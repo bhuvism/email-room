@@ -1,0 +1,43 @@
+# Binaries
+*.exe
+*.exe~
+*.dll
+*.so
+*.dylib
+bin/
+
+# Environment files (contain secrets)
+.env
+.env.email-reader
+.env.attachment-reader
+.env.*
+
+# IDE
+.idea/
+.vscode/
+*.swp
+*.swo
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Local dev tools & secrets (not part of the deployed codebase)
+local/
+*.pem
+*.pem.txt
+
+# Docs (generated, not source-controlled)
+docs/
+
+# Logs
+logs/
+
+# Go
+vendor/
+
+# Cloudflare deployment
+node_modules/
+.wrangler/
+!.env.production.example
+!.env.example

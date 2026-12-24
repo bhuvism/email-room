@@ -1,0 +1,10 @@
+# Keep secrets and anything the Go build does not need out of the build context.
+.git
+.github
+**/.env
+**/.env.*
+**/node_modules
+cloudflare
+local
+logs
+docs

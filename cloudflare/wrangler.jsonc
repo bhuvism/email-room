@@ -1,0 +1,57 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "email-ingestion",
+  "main": "index.ts",
+  "compatibility_date": "2026-12-22",
+  "observability": { "enabled": true },
+  // Every minute: keep email-reader up, and run attachment-reader while its
+  // queue has work. The second is the mailbox sync at
+  // 00:00, 08:00 and 16:00 IST (cron here is UTC).
+  "triggers": { "crons": ["* * * * *", "30 2,10,18 * * *"] },
+  // Nothing needs to call these services, so there is no public address.
+  "workers_dev": false,
+  "preview_urls": false,
+  "containers": [
+    {
+      "class_name": "EmailReader",
+      "name": "email-reader",
+      "scheduling_policy": "durable_object",
+      "images": { "base": { "dockerfile": "../Dockerfile.email-reader" } }
+    },
+    {
+      "class_name": "AttachmentReader",
+      "name": "attachment-reader",
+      "scheduling_policy": "durable_object",
+      "images": { "base": { "dockerfile": "../Dockerfile.attachment-reader" } }
+    }
+  ],
+  "durable_objects": {
+    "bindings": [
+      { "name": "EMAIL_READER", "class_name": "EmailReader" },
+      { "name": "ATTACHMENT_READER", "class_name": "AttachmentReader" }
+    ]
+  },
+  "exports": {
+    "EmailReader": { "type": "durable-object", "storage": "sqlite" },
+    "AttachmentReader": { "type": "durable-object", "storage": "sqlite" }
+  },
+  // Non-secret settings. Everything else is a secret (see .env.production.example).
+  "vars": {
+    "ENV": "production",
+    "AWS_REGION": "ap-south-1",
+    "MONGO_MAX_POOL_SIZE": "16",
+    "MAX_WORKERS": "10000",
+    "MAX_PROCESSORS": "16",
+    "MAX_BODY_BYTES": "1048576",
+    "MAX_CONCURRENT": "8",
+    "ATTACHMENT_BYTE_BUDGET_MB": "128",
+    "LARGE_MESSAGE_THRESHOLD_MB": "10",
+    "LARGE_LANES": "2",
+    "SQS_MAX_MESSAGES": "5",
+    "SQS_WAIT_TIME_SECONDS": "20",
+    "SQS_VISIBILITY_TIMEOUT": "900",
+    "S3_PREFIX": "attachments/",
+    // Roughly 75% of the 500 MiB container (HALF_GB in index.ts).
+    "GOMEMLIMIT": "375MiB"
+  }
+}

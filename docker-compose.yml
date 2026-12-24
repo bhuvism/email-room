@@ -1,0 +1,71 @@
+# Single-server deployment — both services connect to external Redis, MongoDB, and AWS SQS.
+# Set secrets via environment variables on the host or CI/CD pipeline.
+services:
+  email-reader:
+    build:
+      context: .
+      dockerfile: Dockerfile.email-reader
+    ports:
+      - "8080:8080"
+    environment:
+      - PORT=8080
+      - ENV=production
+      - REDIS_URL=${REDIS_URL}
+      - MONGO_URI=${MONGO_URI}
+      - MONGO_DB_NAME=${MONGO_DB_NAME}
+      - AWS_REGION=${AWS_REGION}
+      - AWS_ACCESS_KEY_ID=${AWS_ACCESS_KEY_ID}
+      - AWS_SECRET_ACCESS_KEY=${AWS_SECRET_ACCESS_KEY}
+      - SQS_QUEUE_URL=${SQS_QUEUE_URL}
+      - MONGO_MAX_POOL_SIZE=${MONGO_MAX_POOL_SIZE:-32}
+      - SYNC_CRON_SCHEDULE=${SYNC_CRON_SCHEDULE}
+      - MAX_WORKERS=${MAX_WORKERS}
+      - MAX_PROCESSORS=${MAX_PROCESSORS:-64}
+      - MAX_BODY_BYTES=${MAX_BODY_BYTES:-1048576}
+      - GOMEMLIMIT=${GOMEMLIMIT:-768MiB}
+    restart: unless-stopped
+    logging:
+      driver: json-file
+      options:
+        max-size: "50m"
+        max-file: "5"
+
+  attachment-reader:
+    build:
+      context: .
+      dockerfile: Dockerfile.attachment-reader
+    ports:
+      - "8081:8081"
+    environment:
+      - PORT=8081
+      - ENV=production
+      - REDIS_URL=${REDIS_URL}
+      - MONGO_URI=${MONGO_URI}
+      - MONGO_DB_NAME=${MONGO_DB_NAME}
+      - AWS_REGION=${AWS_REGION}
+      - AWS_ACCESS_KEY_ID=${AWS_ACCESS_KEY_ID}
+      - AWS_SECRET_ACCESS_KEY=${AWS_SECRET_ACCESS_KEY}
+      - SQS_INPUT_QUEUE_URL=${SQS_INPUT_QUEUE_URL}
+      - SQS_OUTPUT_QUEUE_URL=${SQS_OUTPUT_QUEUE_URL}
+      - S3_BUCKET=${S3_BUCKET}
+      - S3_PREFIX=${S3_PREFIX:-attachments/}
+      - S3_REGION=${S3_REGION:-}
+      - S3_KMS_KEY_ID=${S3_KMS_KEY_ID:-}
+      - S3_ENDPOINT=${S3_ENDPOINT:-}
+      - S3_ACCESS_KEY_ID=${S3_ACCESS_KEY_ID:-}
+      - S3_SECRET_ACCESS_KEY=${S3_SECRET_ACCESS_KEY:-}
+      - S3_DISABLE_SSE=${S3_DISABLE_SSE:-}
+      - SQS_MAX_MESSAGES=${SQS_MAX_MESSAGES}
+      - SQS_WAIT_TIME_SECONDS=${SQS_WAIT_TIME_SECONDS}
+      - SQS_VISIBILITY_TIMEOUT=${SQS_VISIBILITY_TIMEOUT}
+      - MAX_CONCURRENT=${MAX_CONCURRENT:-16}
+      - ATTACHMENT_BYTE_BUDGET_MB=${ATTACHMENT_BYTE_BUDGET_MB:-256}
+      - LARGE_MESSAGE_THRESHOLD_MB=${LARGE_MESSAGE_THRESHOLD_MB:-10}
+      - LARGE_LANES=${LARGE_LANES:-2}
+      - GOMEMLIMIT=${GOMEMLIMIT:-768MiB}
+    restart: unless-stopped
+    logging:
+      driver: json-file
+      options:
+        max-size: "50m"
+        max-file: "5"

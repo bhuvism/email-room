@@ -1,0 +1,21 @@
+{
+  "name": "email-ingestion-cloudflare",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "typecheck": "tsc -p tsconfig.json",
+    "test": "node --test *.test.ts",
+    "secrets": "node scripts/check-production-env.mjs && wrangler secret bulk .env.production",
+    "deploy": "wrangler deploy",
+    "logs": "wrangler tail"
+  },
+  "devDependencies": {
+    "@cloudflare/workers-types": "^5.20261217.1",
+    "typescript": "~5.9",
+    "wrangler": "^4.176.2"
+  },
+  "dependencies": {
+    "aws4fetch": "^1.0.20"
+  }
+}

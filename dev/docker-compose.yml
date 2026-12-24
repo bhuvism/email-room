@@ -1,0 +1,19 @@
+# Everything the two services need on one machine. For local development only.
+name: emailroom-dev
+services:
+  mongo:
+    image: mongo:7
+    ports: ["127.0.0.1:27017:27017"]
+    volumes: ["./mongo-init.js:/docker-entrypoint-initdb.d/init.js:ro"]
+  redis:
+    image: redis:7-alpine
+    ports: ["127.0.0.1:6379:6379"]
+  localstack: # stands in for SQS and S3
+    image: localstack/localstack:3.8
+    ports: ["127.0.0.1:4566:4566"]
+    environment: ["SERVICES=sqs,s3", "AWS_DEFAULT_REGION=ap-south-1"]
+    volumes: ["./aws-init.sh:/etc/localstack/init/ready.d/init.sh:ro"]
+    healthcheck:
+      test: ["CMD-SHELL", "awslocal s3 ls | grep -q attachments"] # the last thing aws-init.sh makes
+      interval: 2s
+      retries: 30
