@@ -74,9 +74,11 @@ const (
 	RedisEmailConfPrefix       = "email_conf:"
 	RedisUIDCachePrefix        = "uid_cache:"
 	RedisCredentialRefreshChan = "credential_refresh"
-	RedisUIDCacheTTL           = time.Hour
-	RedisGraphDeltaPrefix      = "graph_delta:"
-	RedisGraphTokenPrefix      = "graph_token:"
+	// RedisUIDCacheTTL is how long a mailbox's place is kept. It must outlast the
+	// time email-reader sleeps (cloudflare/sleep-gate.ts).
+	RedisUIDCacheTTL      = 24 * time.Hour
+	RedisGraphDeltaPrefix = "graph_delta:"
+	RedisGraphTokenPrefix = "graph_token:"
 	// RedisEmailAccountsCacheKey holds the whole account list (one JSON blob),
 	// read-through cached from Mongo for EmailAccountsCacheTTL.
 	RedisEmailAccountsCacheKey = "email_accounts:cache"

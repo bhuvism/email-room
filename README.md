@@ -73,5 +73,6 @@ document-intelligence (separate project)
 
 ON CLOUDFLARE (cloudflare/)
 Timer, every minute ──► Worker
-    15. Keeps email-reader running, and runs attachment-reader only while its queue has work
+    15. Runs email-reader for the first 15 minutes of every hour, and attachment-reader
+         only while its queue has work
 ```

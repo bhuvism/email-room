@@ -1,11 +1,12 @@
 /**
  * Runs email ingestion on Cloudflare Containers. No request ever wakes these
- * services, so cron triggers do: email-reader always runs (it holds mailbox
- * connections), attachment-reader runs only while its queue has work, and the
- * mailbox sync runs three times a day.
+ * services, so cron triggers do: email-reader runs for the first 15 minutes of
+ * every hour (sleep-gate.ts), attachment-reader runs only while its queue has
+ * work, and the mailbox sync runs three times a day.
  */
 import { DurableObject } from 'cloudflare:workers';
 import { decide, queueDepth } from './queue-gate.ts';
+import { isAwake } from './sleep-gate.ts';
 
 const KEEP_ALIVE = '* * * * *';
 const INACTIVITY_MS = 6 * 60 * 60 * 1000; // the platform maximum; renewed by every cron run
@@ -62,6 +63,12 @@ class ServiceHost extends DurableObject<Env> {
 
     if (action === 'stop') this.stop(service, 'queue empty');
     else if (action === 'start' || container.running) await this.keepRunning(service);
+  }
+
+  /** Runs the container while it should be awake. Asleep it costs nothing, and reads nothing. */
+  async runWhenAwake(service: Service): Promise<void> {
+    if (isAwake(Date.now())) await this.keepRunning(service);
+    else if (this.ctx.container!.running) this.stop(service, 'going to sleep');
   }
 
   /** Starts the container if it is down, and replaces it if the image or a setting changed. */
@@ -159,7 +166,7 @@ export default {
     }
     // Settled, so that one service failing to start does not hold back the other.
     const results = await Promise.allSettled([
-      env.EMAIL_READER.getByName('main').keepRunning(emailReader),
+      env.EMAIL_READER.getByName('main').runWhenAwake(emailReader),
       env.ATTACHMENT_READER.getByName('main').runForQueue(attachmentReader, env.SQS_INPUT_QUEUE_URL),
     ]);
     for (const r of results) if (r.status === 'rejected') console.error(String(r.reason));

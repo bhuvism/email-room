@@ -4,8 +4,8 @@
   "main": "index.ts",
   "compatibility_date": "2026-12-22",
   "observability": { "enabled": true },
-  // Every minute: keep email-reader up, and run attachment-reader while its
-  // queue has work. The second is the mailbox sync at
+  // Every minute: run email-reader while it should be awake (sleep-gate.ts), and
+  // attachment-reader while its queue has work. The second is the mailbox sync at
   // 00:00, 08:00 and 16:00 IST (cron here is UTC).
   "triggers": { "crons": ["* * * * *", "30 2,10,18 * * *"] },
   // Nothing needs to call these services, so there is no public address.

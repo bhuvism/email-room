@@ -17,7 +17,11 @@ built from the Dockerfiles in the repository root. Needs Workers Paid and Docker
     npm run logs
 
 ## How it behaves
-- A cron runs every minute. It keeps `email-reader` up, starts `attachment-reader`
+- `email-reader` is awake for the first 15 minutes of every hour by the UTC clock (from half past
+  in IST), then sleeps. Mail that arrives meanwhile is read at the next wake-up, up to about 45
+  minutes late. Change `SLEEP_AFTER_MS` and `WAKE_EVERY_MS` in `sleep-gate.ts`; keep the time
+  between wake-ups below `RedisUIDCacheTTL` (24 hours), which is how long its place in a mailbox is kept.
+- A cron runs every minute. It wakes `email-reader` and puts it to sleep, starts `attachment-reader`
   when messages are waiting, and stops it after five quiet minutes, so idle time
   is not billed. A changed image or
   setting stops the old container with SIGTERM and starts a new one.

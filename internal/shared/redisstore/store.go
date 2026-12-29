@@ -217,7 +217,7 @@ func (s *Store) GetLastUID(ctx context.Context, email string) (uint32, error) {
 	return uint32(uid), nil
 }
 
-// SetLastUID stores the last processed UID with a 1-hour TTL.
+// SetLastUID stores the last processed UID for RedisUIDCacheTTL.
 func (s *Store) SetLastUID(ctx context.Context, email string, uid uint32) error {
 	return s.client.Set(ctx, uidCacheKey(email), strconv.FormatUint(uint64(uid), 10), constants.RedisUIDCacheTTL).Err()
 }

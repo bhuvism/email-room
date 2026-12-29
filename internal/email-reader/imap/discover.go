@@ -25,6 +25,9 @@ func (w *Worker) initDiscovery(ctx context.Context) error {
 			return err
 		}
 		w.cursorReady = true
+		// Also for a mailbox without new mail: otherwise its place would expire, and
+		// mail that arrives while the service sleeps could be missed.
+		w.persistWatermark()
 		return nil
 	}
 	failed := sortedUIDs(w.marks.Failed())
@@ -43,6 +46,15 @@ func (w *Worker) initCursor(ctx context.Context) error {
 		return fmt.Errorf("get last UID: %w", err)
 	}
 
+	uidNext := uint32(1)
+	if mb := w.imapClient.Mailbox(); mb != nil && mb.UidNext > 0 {
+		uidNext = mb.UidNext
+		if lastUID >= uidNext {
+			log.Printf("[worker:%s] saved UID %d is past the end of the mailbox; it was recreated, starting over", w.email, lastUID)
+			lastUID = 0
+		}
+	}
+
 	if lastUID > 0 {
 		log.Printf("[worker:%s] resuming after UID %d", w.email, lastUID)
 		w.marks.Reset(lastUID)
@@ -59,10 +71,6 @@ func (w *Worker) initCursor(ctx context.Context) error {
 		return fmt.Errorf("uid search: %w", err)
 	}
 
-	uidNext := uint32(1)
-	if mb := w.imapClient.Mailbox(); mb != nil && mb.UidNext > 0 {
-		uidNext = mb.UidNext
-	}
 	w.nextUID = uidNext
 	if n := len(uids); n > 0 {
 		sort.Slice(uids, func(i, j int) bool { return uids[i] < uids[j] })
