@@ -1,10 +1,12 @@
-import type { Email, Stored, StoredFile, World } from './email-workflow.ts';
+import type { AnalysisWorld } from './analysis-workflow.ts';
+import type { Email, Stored, StoreWorld } from './store-workflow.ts';
+import type { StoredFile } from './workflow-steps.ts';
 
 type Service = Pick<Fetcher, 'fetch'>;
 const JOBS = 'https://document-intelligence/jobs';
 
-/** The real services behind a workflow. */
-export function services(attachmentReader: Service, intelligence: Service): World {
+/** The real services behind the workflows. */
+export function services(attachmentReader: Service, intelligence: Service): Omit<StoreWorld, 'passOn'> & AnalysisWorld {
   const tell = (path: string, body: unknown) =>
     attachmentReader.fetch(`http://attachment-reader/emails/${path}`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
 
@@ -61,6 +63,15 @@ export function services(attachmentReader: Service, intelligence: Service): Worl
       if (!res.ok) throw await problem('attachment-reader', res);
     },
   };
+}
+
+const ALREADY_EXISTS = 10405;
+
+/** Starts a workflow with this ID, unless there already is one. */
+export async function startOnce<T>(workflow: Pick<Workflow<T>, 'createBatch'>, id: string, params: T): Promise<void> {
+  const { errors } = await workflow.createBatch({ instances: [{ id, params }] });
+  const failed = errors.find((e) => e.code !== ALREADY_EXISTS);
+  if (failed) throw new Error(`workflow not started: ${failed.code} ${failed.message}`);
 }
 
 async function problem(service: string, res: Response): Promise<Error> {

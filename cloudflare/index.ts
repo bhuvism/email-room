@@ -1,13 +1,16 @@
 /**
  * Runs email ingestion on Cloudflare Containers. email-reader always runs: a cron trigger
  * checks every minute that it does. Another runs the mailbox sync three times a day.
- * email-reader hands each email with attachments to a workflow (email-workflow.ts), whose
- * calls start attachment-reader when it is needed.
+ * email-reader hands each email with attachments to a workflow that stores them
+ * (store-workflow.ts), and that starts another to analyse them (analysis-workflow.ts).
+ * Their calls start attachment-reader when it is needed.
  */
 import { DurableObject, WorkerEntrypoint, WorkflowEntrypoint, type WorkflowEvent, type WorkflowStep } from 'cloudflare:workers';
-import { runEmail, STORE_TIMEOUT_MS, type Email, type Steps } from './email-workflow.ts';
+import { analyseEmail, type Analysis } from './analysis-workflow.ts';
 import { decide, queueDepth } from './queue-gate.ts';
-import { services } from './services.ts';
+import { services, startOnce } from './services.ts';
+import { STORE_TIMEOUT_MS, storeEmail, type Email } from './store-workflow.ts';
+import type { Steps } from './workflow-steps.ts';
 
 const KEEP_ALIVE = '* * * * *';
 const INACTIVITY_MS = 6 * 60 * 60 * 1000; // the platform maximum; renewed by every cron run
@@ -37,6 +40,7 @@ type Env = {
   EMAIL_READER: DurableObjectNamespace<EmailReader>;
   ATTACHMENT_READER: DurableObjectNamespace<AttachmentReader>;
   EMAILS: Workflow<Email>;
+  ANALYSIS: Workflow<Analysis>;
   INTELLIGENCE: Fetcher;
 } & Partial<Record<Setting, string>>;
 
@@ -226,20 +230,28 @@ export class EmailDoor extends WorkerEntrypoint<Env> {
   override async fetch(request: Request): Promise<Response> {
     const email = await request.json<Email>().catch(() => null);
     if (typeof email?.mongo_id !== 'string' || !/^[0-9a-f]{24}$/.test(email.mongo_id)) return Response.json({ error: 'bad_request' }, { status: 400 });
-    const { errors } = await this.env.EMAILS.createBatch({ instances: [{ id: email.mongo_id, params: email }] });
-    const failed = errors.find((e) => e.code !== ALREADY_EXISTS);
-    if (failed) {
-      console.error(`email ${email.mongo_id}: no workflow started: ${failed.code} ${failed.message}`);
+    try {
+      await startOnce(this.env.EMAILS, email.mongo_id, email);
+    } catch (err) {
+      console.error(`email ${email.mongo_id}: ${(err as Error).message}`);
       return Response.json({ error: 'unavailable' }, { status: 503 });
     }
     return Response.json({ workflow: email.mongo_id }, { status: 202 });
   }
 }
-const ALREADY_EXISTS = 10405;
+
+const servicesOf = (env: Env) => services(env.ATTACHMENT_READER.getByName('main'), env.INTELLIGENCE);
 
 export class EmailWorkflow extends WorkflowEntrypoint<Env, Email> {
   override async run(event: Readonly<WorkflowEvent<Email>>, step: WorkflowStep): Promise<void> {
-    await runEmail(event.payload, services(this.env.ATTACHMENT_READER.getByName('main'), this.env.INTELLIGENCE), step as unknown as Steps);
+    const passOn = (id: string, files: Analysis['files']) => startOnce(this.env.ANALYSIS, id, { mongo_id: id, files });
+    await storeEmail(event.payload, { ...servicesOf(this.env), passOn }, step as unknown as Steps);
+  }
+}
+
+export class AnalysisWorkflow extends WorkflowEntrypoint<Env, Analysis> {
+  override async run(event: Readonly<WorkflowEvent<Analysis>>, step: WorkflowStep): Promise<void> {
+    await analyseEmail(event.payload, servicesOf(this.env), step as unknown as Steps);
   }
 }
 

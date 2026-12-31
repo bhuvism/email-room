@@ -19,10 +19,12 @@ built from the Dockerfiles in the repository root. Needs Workers Paid and Docker
     npm run logs
 
 ## How it behaves
-- Each email with attachments gets a workflow named after its `mongo_id` (`email-workflow.ts`), at most
-  20 at a time. See them in the dashboard under Workflows, or with
-  `npx wrangler workflows instances list email-ingestion-emails`. One that ended with an error can be
-  restarted there; every step can safely run twice.
+- Each email with attachments gets two workflows, both named after its `mongo_id`:
+  `email-ingestion-emails` stores the attachments, then starts `email-ingestion-analysis`. See them in
+  the dashboard under Workflows, or with `npx wrangler workflows instances list <name>`. Every step can
+  safely run twice, so one that failed can be restarted there. Restarting only the second analyses the
+  stored files again, without the mailbox.
+- At most 20 emails are stored and 100 analysed at the same time (`wrangler.jsonc`); more wait their turn.
 - A file that cannot be read is saved with its error and does not stop the others. When the AI's daily
   allowance is used up, the file waits for the next day, up to three times.
 - `email-reader` always runs, so new mail is read within about a minute.

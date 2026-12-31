@@ -1,18 +1,14 @@
 /**
- * What happens to one email with attachments: attachment-reader stores them, document-intelligence
- * reads each, and the results are saved. It is a workflow, so it survives crashes and deploys: a step
- * that is done is never done again, and one that fails is tried again by itself. Every step can
- * safely run twice.
+ * Has document-intelligence read the stored attachments of one email, and saves the results. It
+ * starts when store-workflow.ts is done and does not need the mailbox, so it can be run again at
+ * any time. Every step can safely run twice.
  */
+import { MINUTE, SECOND, STEP, type StoredFile, type Steps } from './workflow-steps.ts';
 
-/** What email-reader sends (SQSEmailMessage in internal/shared/models). Only its ID matters here. */
-export interface Email { mongo_id: string; [more: string]: unknown }
-export interface StoredFile { id: string; bucket: string; key: string }
-export type Stored = { ok: true; sendOn: boolean; files: StoredFile[] } | { ok: false; reason: string };
+export interface Analysis { mongo_id: string; files: StoredFile[] }
 
-/** The two services, as seen from here. Throwing means: worth trying again. */
-export interface World {
-  store(email: Email): Promise<Stored>;
+/** What this workflow needs. Throwing means: worth trying again. */
+export interface AnalysisWorld {
   /** Hands a file to document-intelligence and returns the ID of the job. */
   send(file: StoredFile): Promise<string>;
   /** "busy", "done", or why the job failed. */
@@ -22,25 +18,9 @@ export interface World {
   /** Deletes jobs whose results are saved. What is left goes by itself after a day. */
   forget(jobs: string[]): Promise<void>;
   saveError(email: string, file: string, error: string): Promise<void>;
-  saveFailure(email: string, reason: string): Promise<void>;
 }
 
-interface StepSettings { retries: { limit: number; delay: number; backoff: 'exponential' }; timeout: number }
-/** The parts of a workflow's step that are used here. */
-export interface Steps {
-  do<T>(name: string, settings: StepSettings, work: () => Promise<T>): Promise<T>;
-  sleep(name: string, ms: number): Promise<void>;
-}
-
-const SECOND = 1000;
-const MINUTE = 60 * SECOND;
 const DAY = 24 * 60 * MINUTE;
-
-/** Eight tries again within about two hours: long enough for a mail server or a service to come back. */
-const PATIENT = { limit: 8, delay: 30 * SECOND, backoff: 'exponential' } as const;
-export const STORE_TIMEOUT_MS = 30 * MINUTE;
-const STORE_STEP: StepSettings = { retries: PATIENT, timeout: STORE_TIMEOUT_MS };
-const STEP: StepSettings = { retries: PATIENT, timeout: 2 * MINUTE };
 
 /** Trying again cannot help with these. */
 const FINAL = new Set(['unreadable', 'too_many_pages', 'not_found', 'too_large', 'empty', 'bad_request', 'bucket_not_allowed', 'storage_access_denied']);
@@ -54,24 +34,15 @@ export const pause = (ask: number): number => (ask <= 20 ? 30 * SECOND : MINUTE)
 
 interface Open { file: StoredFile; job: string; sends: number; days: number }
 
-export async function runEmail(email: Email, world: World, step: Steps, now = Date.now): Promise<void> {
-  const id = email.mongo_id;
-  const stored = await step.do('store attachments', STORE_STEP, () => world.store(email))
-    .catch((err: Error): Stored => ({ ok: false, reason: err.message }));
-  if (!stored.ok) {
-    await step.do('note the failure', STEP, () => world.saveFailure(id, `attachments not stored: ${stored.reason}`));
-    throw new Error(`attachments not stored: ${stored.reason}`);
-  }
-  if (!stored.sendOn) return;
-
+export async function analyseEmail({ mongo_id: id, files }: Analysis, world: AnalysisWorld, step: Steps, now = Date.now): Promise<void> {
   const problems: string[] = [];
   const finished: string[] = [];
   /** One file that cannot be finished does not stop the others. */
   const finish = (file: StoredFile, save: () => Promise<void>): Promise<void> =>
     step.do(`save ${file.id}`, STEP, save).catch((err: Error) => void problems.push(`${file.id}: ${err.message}`));
 
-  const send = async (files: (Pick<Open, 'file' | 'sends' | 'days'>)[]): Promise<Open[]> => {
-    const sent = await Promise.all(files.map(async (f): Promise<Open | null> => {
+  const send = async (batch: (Pick<Open, 'file' | 'sends' | 'days'>)[]): Promise<Open[]> => {
+    const sent = await Promise.all(batch.map(async (f): Promise<Open | null> => {
       try {
         const job = await step.do(`send ${f.file.id}, day ${f.days + 1}, try ${f.sends + 1}`, STEP, () => world.send(f.file));
         return { ...f, job, sends: f.sends + 1 };
@@ -84,7 +55,7 @@ export async function runEmail(email: Email, world: World, step: Steps, now = Da
     return sent.filter((f) => f !== null);
   };
 
-  let open = await send(stored.files.map((file) => ({ file, sends: 0, days: 0 })));
+  let open = await send(files.map((file) => ({ file, sends: 0, days: 0 })));
   let tomorrow: Open[] = [];
   for (let ask = 1; open.length > 0 && ask <= MAX_ASKS; ask++) {
     await step.sleep(`wait ${ask}`, pause(ask));

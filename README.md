@@ -60,7 +60,7 @@ email-reader ◄──► Mail server (IMAP, or Microsoft Graph)
          │                            attachment is in the email. A message that could not be
          │                            sent is sent again a few minutes later
          ▼
-ONE WORKFLOW PER EMAIL (cloudflare/email-workflow.ts)
+STORE THE ATTACHMENTS: one workflow per email (cloudflare/store-workflow.ts)
   │  It has the ID of the email, so an email sent twice is handled once. Every step that is
   │  done stays done, and one that fails is tried again for about two hours
   │
@@ -70,20 +70,23 @@ ONE WORKFLOW PER EMAIL (cloudflare/email-workflow.ts)
   │      │                            The file id never changes, so trying again adds no copies
   │      └──► MongoDB "emails"        Adds each file's name, checksum and location
   │
-  ├──► document-intelligence      10. "Read this file", for each file; answers at once with a job ID
-  │    (separate project,         11. "Is it done?", every 30 to 60 seconds,
+  │ 10. Starts the next workflow, and is done. A slow analysis never delays storing
+  ▼
+ANALYSE THEM: a second workflow per email (cloudflare/analysis-workflow.ts)
+  ├──► document-intelligence      11. "Read this file", for each file; answers at once with a job ID
+  │    (separate project,         12. "Is it done?", every 30 to 60 seconds,
   │     over a private link)          asleep in between
   │
-  └──► attachment-reader          12. Saves each result, or why there is none
+  └──► attachment-reader          13. Saves each result, or why there is none
          └──► MongoDB "email_ai_results"
 
 ON CLOUDFLARE (cloudflare/)
 Timer, every minute ──► Worker
-    13. Keeps email-reader running, and stops attachment-reader
+    14. Keeps email-reader running, and stops attachment-reader
          after five quiet minutes. A workflow starts it again when it needs it
 ```
 
-**Without Cloudflare**, as in section 1, two SQS queues take the place of the workflow: email-reader
+**Without Cloudflare**, as in section 1, two SQS queues take the place of the workflows: email-reader
 sends to `email-metadata`, and attachment-reader sends `{ mongo_id }` to `processed-email` when the
 files are stored. The settings decide: `HANDOFF_URL` makes email-reader send over HTTP, and without
 `SQS_INPUT_QUEUE_URL` attachment-reader only waits for calls.
