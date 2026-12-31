@@ -4,8 +4,8 @@
   "main": "index.ts",
   "compatibility_date": "2026-12-22",
   "observability": { "enabled": true },
-  // Every minute: run email-reader while it should be awake (sleep-gate.ts), and
-  // attachment-reader while its queue has work. The second is the mailbox sync at
+  // Every minute: start email-reader if it is not running, and stop
+  // attachment-reader when it has no more work. The second is the mailbox sync at
   // 00:00, 08:00 and 16:00 IST (cron here is UTC).
   "triggers": { "crons": ["* * * * *", "30 2,10,18 * * *"] },
   // Nothing needs to call these services, so there is no public address.
@@ -35,9 +35,21 @@
     "EmailReader": { "type": "durable-object", "storage": "sqlite" },
     "AttachmentReader": { "type": "durable-object", "storage": "sqlite" }
   },
+  // One per email with attachments (email-workflow.ts). More emails than the limit wait
+  // their turn; attachment-reader works on MAX_CONCURRENT of them at a time.
+  "workflows": [
+    { "name": "email-ingestion-emails", "binding": "EMAILS", "class_name": "EmailWorkflow", "concurrency": { "limit": 20 } }
+  ],
+  // Private link to the service that reads documents. Deploy that Worker first.
+  "services": [
+    { "binding": "INTELLIGENCE", "service": "document-intelligence", "entrypoint": "Analyzer", "props": { "app": "emailroom", "explain": "none" } }
+  ],
   // Non-secret settings. Everything else is a secret (see .env.production.example).
   "vars": {
     "ENV": "production",
+    // Where email-reader sends emails with attachments: "workflow" or "sqs". Either way,
+    // attachment-reader also empties the SQS queue as long as SQS_INPUT_QUEUE_URL is set.
+    "HANDOFF": "workflow",
     "AWS_REGION": "ap-south-1",
     "MONGO_MAX_POOL_SIZE": "16",
     "MAX_WORKERS": "10000",

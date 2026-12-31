@@ -21,6 +21,7 @@ import (
 	"emailroom/internal/shared/config"
 	"emailroom/internal/shared/constants"
 	"emailroom/internal/shared/graph"
+	"emailroom/internal/shared/handoff"
 	"emailroom/internal/shared/logging"
 	"emailroom/internal/shared/models"
 	"emailroom/internal/shared/mongostore"
@@ -36,11 +37,12 @@ import (
 type emailReaderConfig struct {
 	config.BaseConfig
 	SQSQueueURL      string
-	MongoMaxPoolSize int // 0 = default
-	MaxWorkers       int // watchers (one per mailbox) per pod
-	MaxProcessors    int // shared processors per pod; = KEDA targetValue
-	MaxBodyBytes     int // cap on each stored email body
-	DrainTargetSecs  int // T: seconds in which a backlog should clear
+	HandoffURL       string // send emails here and not to SQS; set by the Worker on Cloudflare
+	MongoMaxPoolSize int    // 0 = default
+	MaxWorkers       int    // watchers (one per mailbox) per pod
+	MaxProcessors    int    // shared processors per pod; = KEDA targetValue
+	MaxBodyBytes     int    // cap on each stored email body
+	DrainTargetSecs  int    // T: seconds in which a backlog should clear
 	SafetyFactor     float64
 }
 
@@ -52,6 +54,7 @@ func loadConfig() *emailReaderConfig {
 	return &emailReaderConfig{
 		BaseConfig:       base,
 		SQSQueueURL:      config.GetEnv("SQS_QUEUE_URL"),
+		HandoffURL:       config.GetEnv("HANDOFF_URL"),
 		MongoMaxPoolSize: config.GetEnvInt("MONGO_MAX_POOL_SIZE"),
 		MaxWorkers:       config.GetEnvInt("MAX_WORKERS"),
 		MaxProcessors:    intOr(config.GetEnvInt("MAX_PROCESSORS"), constants.DefaultMaxProcessors),
@@ -150,13 +153,24 @@ func main() {
 	go cfgHolder.RunRefresh(ctx, constants.ServiceConfigRefreshInterval)
 	log.Printf("imap_service config refresher started (interval=%s)", constants.ServiceConfigRefreshInterval)
 
-	// ── SQS ────────────────────────────────────────────────────────────────────
-	sqsClient, err := buildSQSClient(ctx, cfg)
-	if err != nil {
-		log.Fatalf("sqs client: %v", err)
+	// ── Handing emails on: over HTTP, or to SQS ───────────────────────────────
+	var sender handoff.Publisher
+	switch {
+	case cfg.HandoffURL != "":
+		sender = &handoff.HTTP{URL: cfg.HandoffURL}
+		log.Printf("emails with attachments go to %s", cfg.HandoffURL)
+	case cfg.SQSQueueURL != "":
+		sqsClient, err := buildSQSClient(ctx, cfg)
+		if err != nil {
+			log.Fatalf("sqs client: %v", err)
+		}
+		sender = sqspublisher.New(sqsClient, cfg.SQSQueueURL)
+		log.Println("emails with attachments go to SQS")
+	default:
+		log.Fatal("set HANDOFF_URL or SQS_QUEUE_URL: emails with attachments have nowhere to go")
 	}
-	publisher := sqspublisher.New(sqsClient, cfg.SQSQueueURL)
-	log.Println("SQS client ready")
+	publisher := handoff.NewOutbox(sender, mongoStore)
+	go publisher.Run(ctx)
 
 	// ── Graph token manager (stored user-delegated access tokens) ────────
 	graphTokens := graph.NewTokenManager(accounts, redisStore)

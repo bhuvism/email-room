@@ -59,11 +59,14 @@ func TestNormalizePrefix(t *testing.T) {
 	}
 }
 
-func TestGUIDIsV4AndUnique(t *testing.T) {
-	re := regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$`)
-	a, b := newGUID(), newGUID()
-	if !re.MatchString(a) || a == b {
-		t.Errorf("guids: %q %q", a, b)
+func TestFileGUID(t *testing.T) {
+	re := regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-8[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$`)
+	id := fileGUID("m1", "2.1")
+	if !re.MatchString(id) || id != fileGUID("m1", "2.1") {
+		t.Errorf("id %q must be a UUID and stay the same", id)
+	}
+	if id == fileGUID("m1", "2.2") || id == fileGUID("m2", "2.1") {
+		t.Error("another attachment or email needs another id")
 	}
 }
 

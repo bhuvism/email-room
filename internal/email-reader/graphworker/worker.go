@@ -12,11 +12,11 @@ import (
 	"emailroom/internal/email-reader/metrics"
 	"emailroom/internal/shared/constants"
 	"emailroom/internal/shared/graph"
+	"emailroom/internal/shared/handoff"
 	"emailroom/internal/shared/models"
 	"emailroom/internal/shared/mongostore"
 	"emailroom/internal/shared/redisstore"
 	"emailroom/internal/shared/serviceconfig"
-	"emailroom/internal/shared/sqspublisher"
 
 	"go.mongodb.org/mongo-driver/bson/primitive"
 )
@@ -36,7 +36,7 @@ type WorkerConfig struct {
 	Tokens *graph.TokenManager
 	Redis  *redisstore.Store
 	Mongo  *mongostore.Store
-	SQS    *sqspublisher.Publisher
+	SQS    handoff.Publisher
 
 	CfgHolder *serviceconfig.Holder
 
@@ -58,7 +58,7 @@ type Worker struct {
 	client     *graph.Client
 	redis      *redisstore.Store
 	mongo      *mongostore.Store
-	sqs        *sqspublisher.Publisher
+	sqs        handoff.Publisher
 	cfgHolder  *serviceconfig.Holder
 	classifier *imap.OTPClassifier
 	meter      *metrics.Meter
@@ -301,6 +301,7 @@ func (w *Worker) processMessage(ctx context.Context, msg *graph.Message) error {
 		Attachments: []models.AttachmentInfo{},
 		QC:          models.QCInfo{},
 	}
+	doc.Handoff = models.NewHandoff(w.message(doc), now)
 
 	inserted, err := w.mongo.SaveEmailMetadata(ctx, doc)
 	if err != nil {
@@ -318,23 +319,31 @@ func (w *Worker) processMessage(ctx context.Context, msg *graph.Message) error {
 // publish hands an email to attachment-reader. Emails without attachments are
 // complete once saved, so they are not queued.
 func (w *Worker) publish(ctx context.Context, doc *models.EmailDocument) {
-	if !doc.Email.NeedsAttachmentProcessing() {
+	msg := w.message(doc)
+	if msg == nil {
 		log.Printf("[graph:%s] no attachments, not queued id=%s mongo_id=%s", w.email, doc.Email.UID, doc.MongoID)
 		return
 	}
 	sqsCtx, sqsCancel := context.WithTimeout(ctx, w.sqsPublishTimeout())
 	defer sqsCancel()
-	sqsMsg := &models.SQSEmailMessage{
+	if err := w.sqs.Publish(sqsCtx, msg); err != nil {
+		log.Printf("[graph:%s] publish FAILED id=%s, it will be sent again: %v", w.email, doc.Email.UID, err)
+	} else {
+		log.Printf("[graph:%s] publish OK id=%s mongo_id=%s", w.email, doc.Email.UID, doc.MongoID)
+	}
+}
+
+// message is what attachment-reader needs to know about an email; nil if it has no attachments.
+func (w *Worker) message(doc *models.EmailDocument) *models.SQSEmailMessage {
+	if !doc.Email.NeedsAttachmentProcessing() {
+		return nil
+	}
+	return &models.SQSEmailMessage{
 		MongoID:         doc.MongoID,
 		EmailUUID:       doc.Email.UID,
 		EmailProvider:   doc.Email.Provider,
 		IntegrationType: doc.Email.IntegrationType,
 		EmailID:         w.email,
-	}
-	if err := w.sqs.Publish(sqsCtx, sqsMsg); err != nil {
-		log.Printf("[graph:%s] SQS publish FAILED id=%s: %v", w.email, doc.Email.UID, err)
-	} else {
-		log.Printf("[graph:%s] SQS publish OK id=%s mongo_id=%s", w.email, doc.Email.UID, doc.MongoID)
 	}
 }
 

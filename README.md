@@ -55,24 +55,35 @@ email-reader ◄──► Mail server (IMAP, or Microsoft Graph)
   │  4. Keeps a connection open and is told when mail arrives
   │  5. Fetches the headers, the text and a list of attachments, not the files
   │  6. Marks one-time-password emails
-  ├──► MongoDB "emails"            7. Saves the email
-  └──► SQS "email-metadata"        8. Only if it has attachments: sends its ID and
-         │                            where each attachment is in the email
+  ├──► MongoDB "emails"            7. Saves the email, and with it the message for step 8
+  └──► Worker (private address)    8. Only if it has attachments: sends its ID and where each
+         │                            attachment is in the email. A message that could not be
+         │                            sent is sent again a few minutes later
          ▼
-STORE THE ATTACHMENTS
-attachment-reader
-  │  9. Takes a message when there is enough memory for its attachments
-  ├──► Mail server                10. Fetches each attachment in small pieces
-  ├──► S3 or Cloudflare R2        11. Streams it to attachments/<email id>/<file id>/<name>
-  ├──► MongoDB "emails"           12. Adds each file's name, checksum and location
-  └──► SQS "processed-email"      13. Only if files were stored: sends { mongo_id }
-         │                            On an error the message is tried again, up to 5 times
-         ▼
-document-intelligence (separate project)
-    14. Sorts the attachments into documents and copies out what they say
+ONE WORKFLOW PER EMAIL (cloudflare/email-workflow.ts)
+  │  It has the ID of the email, so an email sent twice is handled once. Every step that is
+  │  done stays done, and one that fails is tried again for about two hours
+  │
+  ├──► attachment-reader           9. "Store the attachments of this email"
+  │      ├──► Mail server             Fetches each in small pieces, once there is memory for them
+  │      ├──► S3 or Cloudflare R2     Streams it to attachments/<email id>/<file id>/<name>.
+  │      │                            The file id never changes, so trying again adds no copies
+  │      └──► MongoDB "emails"        Adds each file's name, checksum and location
+  │
+  ├──► document-intelligence      10. "Read this file", for each file; answers at once with a job ID
+  │    (separate project,         11. "Is it done?", every 30 to 60 seconds,
+  │     over a private link)          asleep in between
+  │
+  └──► attachment-reader          12. Saves each result, or why there is none
+         └──► MongoDB "email_ai_results"
 
 ON CLOUDFLARE (cloudflare/)
 Timer, every minute ──► Worker
-    15. Runs email-reader for the first 15 minutes of every hour, and attachment-reader
-         only while its queue has work
+    13. Keeps email-reader running, and stops attachment-reader
+         after five quiet minutes. A workflow starts it again when it needs it
 ```
+
+**Without Cloudflare**, as in section 1, two SQS queues take the place of the workflow: email-reader
+sends to `email-metadata`, and attachment-reader sends `{ mongo_id }` to `processed-email` when the
+files are stored. The settings decide: `HANDOFF_URL` makes email-reader send over HTTP, and without
+`SQS_INPUT_QUEUE_URL` attachment-reader only waits for calls.

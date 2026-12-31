@@ -126,20 +126,29 @@ func main() {
 	log.Println("connected to MongoDB")
 
 	// ── SQS clients ────────────────────────────────────────────────────────────
-	sqsClient, err := buildSQSClient(ctx, cfg)
-	if err != nil {
-		log.Fatalf("sqs client: %v", err)
+	// Without an input queue, emails come only over HTTP, one call per email (api/emails.go).
+	var consumer *sqsconsumer.Consumer
+	var publisher *sqspublisher.Publisher
+	if cfg.SQSInputQueueURL != "" {
+		if cfg.SQSOutputQueueURL == "" {
+			log.Fatal("SQS_OUTPUT_QUEUE_URL is required together with SQS_INPUT_QUEUE_URL")
+		}
+		sqsClient, err := buildSQSClient(ctx, cfg)
+		if err != nil {
+			log.Fatalf("sqs client: %v", err)
+		}
+		consumer = sqsconsumer.New(
+			sqsClient,
+			cfg.SQSInputQueueURL,
+			cfg.SQSMaxMessages,
+			cfg.SQSWaitTimeSeconds,
+			cfg.SQSVisibilityTimeout,
+		)
+		publisher = sqspublisher.New(sqsClient, cfg.SQSOutputQueueURL)
+		log.Println("SQS consumer and publisher ready")
+	} else {
+		log.Println("no SQS queue: waiting for calls")
 	}
-
-	consumer := sqsconsumer.New(
-		sqsClient,
-		cfg.SQSInputQueueURL,
-		cfg.SQSMaxMessages,
-		cfg.SQSWaitTimeSeconds,
-		cfg.SQSVisibilityTimeout,
-	)
-	publisher := sqspublisher.New(sqsClient, cfg.SQSOutputQueueURL)
-	log.Println("SQS consumer and publisher ready")
 
 	// ── IMAP service config ──────────────────────────────────────────────────
 	imapCfg, err := mongoStore.GetIMAPServiceConfig(ctx)
@@ -195,7 +204,7 @@ func main() {
 		pool.MaxConcurrent(), cfg.ByteBudgetMB, cfg.LargeThreshMB, cfg.LargeLanes)
 
 	// ── HTTP server ────────────────────────────────────────────────────────────
-	apiServer := api.New(pool, consumer)
+	apiServer := api.New(pool, consumer, mongoStore)
 	httpServer := &http.Server{
 		Addr:    ":" + cfg.Port,
 		Handler: apiServer.Engine(),
@@ -209,7 +218,9 @@ func main() {
 	}()
 
 	// ── Start workers ──────────────────────────────────────────────────────────
-	go pool.Run(ctx)
+	if consumer != nil {
+		go pool.Run(ctx)
+	}
 
 	// ── Graceful shutdown ──────────────────────────────────────────────────────
 	quit := make(chan os.Signal, 1)

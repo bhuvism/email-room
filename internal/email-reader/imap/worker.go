@@ -14,10 +14,10 @@ import (
 	"emailroom/internal/email-reader/metrics"
 	"emailroom/internal/shared/constants"
 	"emailroom/internal/shared/graph"
+	"emailroom/internal/shared/handoff"
 	"emailroom/internal/shared/mongostore"
 	"emailroom/internal/shared/redisstore"
 	"emailroom/internal/shared/serviceconfig"
-	"emailroom/internal/shared/sqspublisher"
 
 	goimap "github.com/emersion/go-imap"
 	idle "github.com/emersion/go-imap-idle"
@@ -54,7 +54,7 @@ type WorkerConfig struct {
 
 	Redis *redisstore.Store
 	Mongo *mongostore.Store
-	SQS   *sqspublisher.Publisher
+	SQS   handoff.Publisher
 
 	// Tokens resolves OAuth access tokens from the account list (cached in Redis,
 	// force-refreshed on auth failure). Required when AuthMethod is xoauth2;
@@ -103,7 +103,7 @@ type Worker struct {
 	emailConfigID    int
 	redis            *redisstore.Store
 	mongo            *mongostore.Store
-	sqs              *sqspublisher.Publisher
+	sqs              handoff.Publisher
 	tokens           *graph.TokenManager
 	cfgHolder        *serviceconfig.Holder
 	credRefresh      func(ctx context.Context, hospitalID, emailConfigID int) (string, error)

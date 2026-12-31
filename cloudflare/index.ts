@@ -1,23 +1,27 @@
 /**
- * Runs email ingestion on Cloudflare Containers. No request ever wakes these
- * services, so cron triggers do: email-reader runs for the first 15 minutes of
- * every hour (sleep-gate.ts), attachment-reader runs only while its queue has
- * work, and the mailbox sync runs three times a day.
+ * Runs email ingestion on Cloudflare Containers. email-reader always runs: a cron trigger
+ * checks every minute that it does. Another runs the mailbox sync three times a day.
+ * email-reader hands each email with attachments to a workflow (email-workflow.ts), whose
+ * calls start attachment-reader when it is needed.
  */
-import { DurableObject } from 'cloudflare:workers';
+import { DurableObject, WorkerEntrypoint, WorkflowEntrypoint, type WorkflowEvent, type WorkflowStep } from 'cloudflare:workers';
+import { runEmail, STORE_TIMEOUT_MS, type Email, type Steps } from './email-workflow.ts';
 import { decide, queueDepth } from './queue-gate.ts';
-import { isAwake } from './sleep-gate.ts';
+import { services } from './services.ts';
 
 const KEEP_ALIVE = '* * * * *';
 const INACTIVITY_MS = 6 * 60 * 60 * 1000; // the platform maximum; renewed by every cron run
 const SIGTERM = 15;
+const START_TIMEOUT_MS = 2 * 60 * 1000;
+/** Inside a container only: an address set aside for documentation, so it can never be a real server. */
+const DOOR_ADDRESS = '192.0.2.1:80';
 
 const SHARED = [
   'ENV', 'REDIS_URL', 'MONGO_URI', 'MONGO_DB_NAME', 'MONGO_MAX_POOL_SIZE',
   'AWS_REGION', 'AWS_ACCESS_KEY_ID', 'AWS_SECRET_ACCESS_KEY', 'GOMEMLIMIT',
 ] as const;
 
-const EMAIL_READER = [...SHARED, 'SQS_QUEUE_URL', 'MAX_WORKERS', 'MAX_PROCESSORS', 'MAX_BODY_BYTES'] as const;
+const EMAIL_READER = [...SHARED, 'HANDOFF', 'SQS_QUEUE_URL', 'MAX_WORKERS', 'MAX_PROCESSORS', 'MAX_BODY_BYTES'] as const;
 
 const ATTACHMENT_READER = [
   ...SHARED,
@@ -32,12 +36,17 @@ type Setting = (typeof EMAIL_READER)[number] | (typeof ATTACHMENT_READER)[number
 type Env = {
   EMAIL_READER: DurableObjectNamespace<EmailReader>;
   ATTACHMENT_READER: DurableObjectNamespace<AttachmentReader>;
+  EMAILS: Workflow<Email>;
+  INTELLIGENCE: Fetcher;
 } & Partial<Record<Setting, string>>;
 
 interface Service {
   name: string;
   keys: readonly Setting[];
   port: number;
+  health: string;
+  /** Whether it hands emails on. */
+  door?: boolean;
   instance: 'lite' | 'basic' | { vcpu: number; memoryMib: number; diskMb: number };
   /** Replaces the image's entrypoint, for one-off jobs. */
   entrypoint?: string[];
@@ -46,39 +55,86 @@ interface Service {
 class ServiceHost extends DurableObject<Env> {
   private watching = false;
   private stopping = false;
+  private starting?: Promise<void>;
+  private doorOpen = false;
+  /** Calls the container is working on. */
+  private calls = 0;
 
-  /** Runs the container while its queue has work, and stops it after a quiet spell. */
-  async runForQueue(service: Service, url: string | undefined): Promise<void> {
+  /** Passes a call to the container, starting it first if needed. */
+  protected async call(service: Service, path: string, request: Request): Promise<Response> {
+    this.calls++;
+    try {
+      const body = await request.arrayBuffer();
+      await this.waitUntilReady(service);
+      const res = await this.ctx.container!.getTcpPort(service.port).fetch(`http://container${path}`, {
+        method: request.method, headers: { 'Content-Type': 'application/json' }, body, signal: AbortSignal.timeout(STORE_TIMEOUT_MS),
+      });
+      return new Response(res.status === 204 ? null : await res.arrayBuffer(), { status: res.status, headers: { 'Content-Type': 'application/json' } });
+    } catch (err) {
+      console.error(`${service.name}: ${path}: ${(err as Error).message}`);
+      return Response.json({ error: 'unavailable' }, { status: 503 });
+    } finally {
+      this.calls--;
+      await this.ctx.storage.put('idle-since', null);
+    }
+  }
+
+  private async waitUntilReady(service: Service): Promise<void> {
+    const deadline = Date.now() + START_TIMEOUT_MS;
+    while (Date.now() < deadline) {
+      // One that is shutting down has to exit before it can be started again.
+      if (!(this.stopping && this.ctx.container!.running)) {
+        await this.keepRunning(service);
+        if (!this.stopping && (await this.isHealthy(service))) return;
+      }
+      await new Promise((resolve) => setTimeout(resolve, 1000));
+    }
+    throw new Error('container did not become ready');
+  }
+
+  private async isHealthy({ port, health }: Service): Promise<boolean> {
+    try {
+      const res = await this.ctx.container!.getTcpPort(port).fetch(`http://container${health}`, { signal: AbortSignal.timeout(5000) });
+      await res.body?.cancel();
+      return res.ok;
+    } catch {
+      return false;
+    }
+  }
+
+  /** Runs the container while it has calls or its queue has work, and stops it after a quiet spell. */
+  async runForWork(service: Service, url: string | undefined): Promise<void> {
     const container = this.ctx.container!;
-    const depth = await queueDepth({
-      url: url ?? '', region: this.env.AWS_REGION ?? '',
+    const queued = !url ? 0 : await queueDepth({
+      url, region: this.env.AWS_REGION ?? '',
       accessKeyId: this.env.AWS_ACCESS_KEY_ID ?? '', secretAccessKey: this.env.AWS_SECRET_ACCESS_KEY ?? '',
     }).catch((err: Error) => {
       console.error(`${service.name}: ${err.message}`);
       return null;
     });
     const before = (await this.ctx.storage.get<number>('idle-since')) ?? null;
+    const depth = queued === null ? null : queued + this.calls;
     const { action, idleSince } = decide({ running: container.running, depth, idleSince: before, now: Date.now() });
     if (idleSince !== before) await this.ctx.storage.put('idle-since', idleSince);
 
-    if (action === 'stop') this.stop(service, 'queue empty');
+    if (action === 'stop' && this.calls === 0) this.stop(service, 'no more work'); // a call may have come in just now
     else if (action === 'start' || container.running) await this.keepRunning(service);
   }
 
-  /** Runs the container while it should be awake. Asleep it costs nothing, and reads nothing. */
-  async runWhenAwake(service: Service): Promise<void> {
-    if (isAwake(Date.now())) await this.keepRunning(service);
-    else if (this.ctx.container!.running) this.stop(service, 'going to sleep');
+  /** Makes sure the container runs. Shared by callers that overlap, so the container is never started twice. */
+  keepRunning(service: Service): Promise<void> {
+    return (this.starting ??= this.startOrRenew(service).finally(() => (this.starting = undefined)));
   }
 
   /** Starts the container if it is down, and replaces it if the image or a setting changed. */
-  async keepRunning(service: Service): Promise<void> {
+  private async startOrRenew(service: Service): Promise<void> {
     const container = this.ctx.container!;
     if (container.running) {
       if ((await this.ctx.storage.get('started-with')) === (await this.fingerprint(service))) {
         await container.setInactivityTimeout(INACTIVITY_MS);
+        await this.openDoor(service);
         this.watch(service);
-      } else {
+      } else if (!this.stopping) {
         this.stop(service, 'image or settings changed'); // a later tick starts the new one
       }
       return;
@@ -102,10 +158,12 @@ class ServiceHost extends DurableObject<Env> {
   private async start(service: Service): Promise<void> {
     const container = this.ctx.container!;
     const env: Record<string, string> = { PORT: String(service.port) };
+    if (service.door && this.env.HANDOFF === 'workflow') env.HANDOFF_URL = `http://${DOOR_ADDRESS}/`;
     for (const key of service.keys) if (this.env[key]) env[key] = this.env[key]!;
 
     this.watching = false;
     this.stopping = false;
+    this.doorOpen = false;
     // enableInternet: IMAP, Redis and MongoDB are plain TCP, which is blocked without it.
     container.start({
       image: container.images.base,
@@ -114,10 +172,18 @@ class ServiceHost extends DurableObject<Env> {
       enableInternet: true,
       env,
     });
+    await this.openDoor(service);
     await this.ctx.storage.put('started-with', await this.fingerprint(service));
     console.log(`${service.name}: started`);
     await container.setInactivityTimeout(INACTIVITY_MS);
     this.watch(service);
+  }
+
+  /** Lets the container hand emails to EmailDoor. Done again if this object was restarted meanwhile. */
+  private async openDoor(service: Service): Promise<void> {
+    if (!service.door || this.doorOpen) return;
+    await this.ctx.container!.interceptOutboundHttp(DOOR_ADDRESS, (this.ctx.exports as unknown as { EmailDoor: Fetcher }).EmailDoor);
+    this.doorOpen = true;
   }
 
   private watch(service: Service): void {
@@ -143,17 +209,50 @@ class ServiceHost extends DurableObject<Env> {
 }
 
 export class EmailReader extends ServiceHost {}
-export class AttachmentReader extends ServiceHost {}
+
+export class AttachmentReader extends ServiceHost {
+  /** Only a workflow calls this. */
+  override fetch(request: Request): Promise<Response> {
+    return this.call(attachmentReader, `/services/email-attachment/api/v1${new URL(request.url).pathname}`, request);
+  }
+}
+
+/**
+ * What answers when email-reader calls DOOR_ADDRESS: it starts one workflow per email. The
+ * workflow has the ID of the email, so an email that is sent twice is still handled once.
+ * Nothing outside the container can reach this.
+ */
+export class EmailDoor extends WorkerEntrypoint<Env> {
+  override async fetch(request: Request): Promise<Response> {
+    const email = await request.json<Email>().catch(() => null);
+    if (typeof email?.mongo_id !== 'string' || !/^[0-9a-f]{24}$/.test(email.mongo_id)) return Response.json({ error: 'bad_request' }, { status: 400 });
+    const { errors } = await this.env.EMAILS.createBatch({ instances: [{ id: email.mongo_id, params: email }] });
+    const failed = errors.find((e) => e.code !== ALREADY_EXISTS);
+    if (failed) {
+      console.error(`email ${email.mongo_id}: no workflow started: ${failed.code} ${failed.message}`);
+      return Response.json({ error: 'unavailable' }, { status: 503 });
+    }
+    return Response.json({ workflow: email.mongo_id }, { status: 202 });
+  }
+}
+const ALREADY_EXISTS = 10405;
+
+export class EmailWorkflow extends WorkflowEntrypoint<Env, Email> {
+  override async run(event: Readonly<WorkflowEvent<Email>>, step: WorkflowStep): Promise<void> {
+    await runEmail(event.payload, services(this.env.ATTACHMENT_READER.getByName('main'), this.env.INTELLIGENCE), step as unknown as Steps);
+  }
+}
 
 // Keep GOMEMLIMIT in wrangler.jsonc at about 75% of memoryMib. Changing it is also
 // what restarts running containers: a size change alone does not.
 const HALF_GB = { vcpu: 0.25, memoryMib: 500, diskMb: 2000 };
 
-const emailReader: Service = { name: 'email-reader', keys: EMAIL_READER, port: 8080, instance: HALF_GB };
-const attachmentReader: Service = { name: 'attachment-reader', keys: ATTACHMENT_READER, port: 8081, instance: HALF_GB };
+const emailReader: Service = { name: 'email-reader', keys: EMAIL_READER, port: 8080, health: '/services/email-reader/health', door: true, instance: HALF_GB };
+const attachmentReader: Service = { name: 'attachment-reader', keys: ATTACHMENT_READER, port: 8081, health: '/services/email-attachment/health', instance: HALF_GB };
 const mailboxSync: Service = {
   ...emailReader,
   name: 'email-reader-sync',
+  door: false, // it only copies the list of mailboxes
   instance: 'lite',
   entrypoint: ['/bin/email-reader', '--sync-once'],
 };
@@ -166,8 +265,8 @@ export default {
     }
     // Settled, so that one service failing to start does not hold back the other.
     const results = await Promise.allSettled([
-      env.EMAIL_READER.getByName('main').runWhenAwake(emailReader),
-      env.ATTACHMENT_READER.getByName('main').runForQueue(attachmentReader, env.SQS_INPUT_QUEUE_URL),
+      env.EMAIL_READER.getByName('main').keepRunning(emailReader),
+      env.ATTACHMENT_READER.getByName('main').runForWork(attachmentReader, env.SQS_INPUT_QUEUE_URL),
     ]);
     for (const r of results) if (r.status === 'rejected') console.error(String(r.reason));
   },
