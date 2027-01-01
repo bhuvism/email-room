@@ -2,6 +2,7 @@ package worker
 
 import (
 	"context"
+	"encoding/json"
 	"log"
 	"sync"
 	"sync/atomic"
@@ -9,6 +10,7 @@ import (
 
 	"emailroom/internal/attachment-reader/sqsconsumer"
 	"emailroom/internal/shared/constants"
+	"emailroom/internal/shared/models"
 
 	"github.com/aws/aws-sdk-go-v2/service/sqs/types"
 )
@@ -18,12 +20,14 @@ type Pool struct {
 	handler       *Handler
 	maxConcurrent int
 	admit         *Admitter
+	mailboxes     *Mailboxes
 
 	// sem holds one slot per message this pod has received and not finished.
 	// Slots are reserved BEFORE polling, so the pod never holds more messages
 	// than it can start: nothing sits in memory with a visibility timer
 	// running while it waits for a slot.
-	sem chan struct{}
+	sem   chan struct{}
+	calls chan struct{} // the same for Store, so that waiting for the queue does not hold up calls
 
 	active    atomic.Int64
 	processed atomic.Int64
@@ -56,7 +60,9 @@ func NewPool(consumer *sqsconsumer.Consumer, handler *Handler, maxConcurrent int
 		handler:       handler,
 		maxConcurrent: maxConcurrent,
 		admit:         admit,
+		mailboxes:     NewMailboxes(),
 		sem:           make(chan struct{}, maxConcurrent),
+		calls:         make(chan struct{}, maxConcurrent),
 	}
 }
 
@@ -135,6 +141,65 @@ func (p *Pool) reserveSlots(ctx context.Context) int {
 
 func (p *Pool) handle(ctx context.Context, msg types.Message) {
 	weight, known := messageWeight(*msg.Body)
+	var email models.SQSEmailMessage
+	_ = json.Unmarshal([]byte(*msg.Body), &email) // Handle reports a message that cannot be read
+	release, err := p.connection(ctx, &email)
+	if err != nil {
+		log.Printf("[pool] no connection for mongo_id=%s: %v", email.MongoID, err)
+		return
+	}
+	defer release()
+	_ = p.work(ctx, weight, known, func() error {
+		err := p.handler.Handle(ctx, msg)
+		if err == nil {
+			if derr := p.consumer.Delete(ctx, *msg.ReceiptHandle); derr != nil {
+				log.Printf("[pool] delete error: %v", derr)
+			}
+		}
+		return err
+	})
+}
+
+// connection waits until one more connection to the email's mailbox may be opened.
+func (p *Pool) connection(ctx context.Context, msg *models.SQSEmailMessage) (release func(), err error) {
+	limit, err := p.handler.connectionsFor(ctx, msg)
+	if err != nil || limit == 0 {
+		return func() {}, err
+	}
+	return p.mailboxes.Acquire(ctx, msg.EmailID, limit)
+}
+
+// Store does the work for one email at once and returns what was stored. It waits for a
+// connection to the mailbox, a free slot and memory. The connection comes first: otherwise
+// the emails of one busy mailbox would wait in all the slots, and hold up every other one.
+func (p *Pool) Store(ctx context.Context, msg *models.SQSEmailMessage) (infos []models.AttachmentInfo, err error) {
+	release, err := p.connection(ctx, msg)
+	if err != nil {
+		return nil, err
+	}
+	defer release()
+	select {
+	case p.calls <- struct{}{}:
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+	p.active.Add(1)
+	defer func() {
+		<-p.calls
+		p.active.Add(-1)
+	}()
+	err = p.work(ctx, msg.AttachmentBytes, msg.PartsKnown, func() error {
+		infos, err = p.handler.Store(ctx, msg)
+		return err
+	})
+	return infos, err
+}
+
+// SendsOn reports whether stored attachments go on to document-intelligence.
+func (p *Pool) SendsOn() bool { return p.handler.SendsOn() }
+
+// work runs do once there is memory for that many bytes, and keeps the statistics.
+func (p *Pool) work(ctx context.Context, weight int64, known bool, do func() error) error {
 	if !known {
 		// No size on the message (older publisher, or Graph): it will fetch
 		// the whole message, so reserve it as a large one.
@@ -144,17 +209,12 @@ func (p *Pool) handle(ctx context.Context, msg types.Message) {
 
 	release, err := p.admit.Acquire(ctx, weight)
 	if err != nil {
-		return // shutting down; the message returns to the queue after its visibility timeout
+		return err // shutting down, or the caller has gone
 	}
 	defer release()
 
 	start := time.Now()
-	herr := p.handler.Handle(ctx, msg)
-	if herr == nil {
-		if derr := p.consumer.Delete(ctx, *msg.ReceiptHandle); derr != nil {
-			log.Printf("[pool] delete error: %v", derr)
-		}
-	}
+	herr := do()
 	// Failures count toward W: a timeout is exactly the sample it must not miss.
 	if large {
 		p.wLarge.record(time.Since(start))
@@ -165,9 +225,10 @@ func (p *Pool) handle(ctx context.Context, msg types.Message) {
 	if herr != nil {
 		log.Printf("[pool] handle error: %v", herr)
 		p.errors.Add(1)
-		return
+		return herr
 	}
 	p.processed.Add(1)
+	return nil
 }
 
 // AvgProcessingMs returns W for small messages. Large messages are tracked

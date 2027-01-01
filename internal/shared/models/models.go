@@ -1,6 +1,7 @@
 package models
 
 import (
+	"encoding/json"
 	"time"
 
 	"go.mongodb.org/mongo-driver/bson/primitive"
@@ -46,6 +47,27 @@ type EmailDocument struct {
 	Hospital    HospitalInfo       `bson:"hospital"      json:"hospital"`
 	Attachments []AttachmentInfo   `bson:"attachments"   json:"attachments"`
 	QC          QCInfo             `bson:"qc"            json:"qc"`
+	// Handoff is there only until the email was sent to attachment-reader.
+	Handoff *Handoff `bson:"handoff,omitempty" json:"-"`
+}
+
+// Handoff is a message for attachment-reader that was not sent yet. It is saved with the
+// email, because where the attachments are in it is known only while it is being read.
+type Handoff struct {
+	Message string    `bson:"message"` // an SQSEmailMessage as JSON
+	SavedAt time.Time `bson:"saved_at"`
+}
+
+// NewHandoff returns nil if there is no message to send.
+func NewHandoff(msg *SQSEmailMessage, now time.Time) *Handoff {
+	if msg == nil {
+		return nil
+	}
+	body, err := json.Marshal(msg)
+	if err != nil {
+		panic(err) // only strings, numbers and lists: cannot fail
+	}
+	return &Handoff{Message: string(body), SavedAt: now}
 }
 
 // TransactionInfo holds application-level timestamps.

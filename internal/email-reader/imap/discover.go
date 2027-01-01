@@ -26,7 +26,7 @@ func (w *Worker) initDiscovery(ctx context.Context) error {
 		}
 		w.cursorReady = true
 		// Also for a mailbox without new mail: otherwise its place would expire, and
-		// mail that arrives while the service sleeps could be missed.
+		// mail that arrives while the service is down could be missed.
 		w.persistWatermark()
 		return nil
 	}

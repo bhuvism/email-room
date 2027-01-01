@@ -9,10 +9,10 @@ import (
 
 	"emailroom/internal/email-reader/metrics"
 	workerpool "emailroom/internal/email-reader/pool"
+	"emailroom/internal/shared/handoff"
 	"emailroom/internal/shared/models"
 	"emailroom/internal/shared/mongostore"
 	"emailroom/internal/shared/redisstore"
-	"emailroom/internal/shared/sqspublisher"
 
 	"github.com/gin-gonic/gin"
 	"go.mongodb.org/mongo-driver/bson/primitive"
@@ -30,11 +30,11 @@ type Server struct {
 	redis     *redisstore.Store
 	pool      *workerpool.Pool
 	mongo     *mongostore.Store
-	publisher *sqspublisher.Publisher
+	publisher handoff.Publisher
 	scaling   ScalingParams
 }
 
-func New(redis *redisstore.Store, pool *workerpool.Pool, mongo *mongostore.Store, publisher *sqspublisher.Publisher, scaling ScalingParams) *Server {
+func New(redis *redisstore.Store, pool *workerpool.Pool, mongo *mongostore.Store, publisher handoff.Publisher, scaling ScalingParams) *Server {
 	s := &Server{
 		router:    gin.Default(),
 		redis:     redis,
@@ -143,7 +143,7 @@ type IngestRequest struct {
 	EmailConfigID   int      `json:"email_config_id"`
 }
 
-// ingestEmail accepts an email payload via HTTP, saves to MongoDB, and publishes to SQS.
+// ingestEmail accepts an email payload via HTTP, saves to MongoDB, and sends it on to attachment-reader.
 // This simulates what the IMAP worker does — useful for testing via Postman.
 func (s *Server) ingestEmail(c *gin.Context) {
 	var req IngestRequest
@@ -185,6 +185,17 @@ func (s *Server) ingestEmail(c *gin.Context) {
 		Attachments: []models.AttachmentInfo{},
 		QC:          models.QCInfo{},
 	}
+	var msg *models.SQSEmailMessage
+	if doc.Email.NeedsAttachmentProcessing() {
+		msg = &models.SQSEmailMessage{
+			MongoID:         doc.MongoID,
+			EmailUUID:       doc.Email.UID,
+			EmailProvider:   doc.Email.Provider,
+			IntegrationType: doc.Email.IntegrationType,
+			EmailID:         req.Account,
+		}
+	}
+	doc.Handoff = models.NewHandoff(msg, now)
 
 	inserted, err := s.mongo.SaveEmailMetadata(ctx, doc)
 	if err != nil {
@@ -201,19 +212,11 @@ func (s *Server) ingestEmail(c *gin.Context) {
 		return
 	}
 
-	queued := doc.Email.NeedsAttachmentProcessing()
-	if queued {
-		sqsMsg := &models.SQSEmailMessage{
-			MongoID:         doc.MongoID,
-			EmailUUID:       doc.Email.UID,
-			EmailProvider:   doc.Email.Provider,
-			IntegrationType: doc.Email.IntegrationType,
-			EmailID:         req.Account,
-		}
-		if err := s.publisher.Publish(ctx, sqsMsg); err != nil {
-			log.Printf("[api] SQS publish failed for mongo_id=%s: %v", doc.MongoID, err)
+	if msg != nil {
+		if err := s.publisher.Publish(ctx, msg); err != nil {
+			log.Printf("[api] publish failed for mongo_id=%s: %v", doc.MongoID, err)
 			c.JSON(http.StatusInternalServerError, gin.H{
-				"error":    fmt.Sprintf("sqs publish: %v", err),
+				"error":    fmt.Sprintf("publish, it will be sent again: %v", err),
 				"mongo_id": doc.MongoID,
 			})
 			return
@@ -221,10 +224,10 @@ func (s *Server) ingestEmail(c *gin.Context) {
 	}
 
 	c.JSON(http.StatusCreated, gin.H{
-		"message":       "ingested",
-		"mongo_id":      doc.MongoID,
-		"uid":           req.UID,
-		"account":       req.Account,
-		"sqs_published": queued,
+		"message":   "ingested",
+		"mongo_id":  doc.MongoID,
+		"uid":       req.UID,
+		"account":   req.Account,
+		"published": msg != nil,
 	})
 }

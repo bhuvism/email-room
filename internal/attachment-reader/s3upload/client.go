@@ -9,7 +9,7 @@ package s3upload
 
 import (
 	"context"
-	"crypto/rand"
+	"crypto/sha256"
 	"fmt"
 	"io"
 	"log"
@@ -45,14 +45,17 @@ type Config struct {
 
 // Request describes one attachment.
 type Request struct {
-	MongoID  string // owning email document; part of the key
+	MongoID string // owning email document; part of the key
+	// Part says which attachment of the email this is. The same email and part always give
+	// the same id and key, so trying again replaces the file instead of adding a second one.
+	Part     string
 	FileName string // original name, used (sanitised) as the key's last segment
 	Size     int64  // exact length if known, -1 if not; used for logging only
 }
 
 // Result is what was stored.
 type Result struct {
-	GUID   string // generated id; stored as file_guid
+	GUID   string // stored as file_guid
 	Bucket string
 	Key    string
 	ETag   string
@@ -98,7 +101,7 @@ func (c *Client) Check(ctx context.Context) error {
 // the transfer manager aborts the multipart upload, so no orphaned parts are
 // left billing in the bucket.
 func (c *Client) Upload(ctx context.Context, req Request, src io.Reader) (*Result, error) {
-	guid := newGUID()
+	guid := fileGUID(req.MongoID, req.Part)
 	key := objectKey(c.cfg.Prefix, req.MongoID, guid, req.FileName)
 
 	declared := "unknown"
@@ -217,13 +220,10 @@ func contentType(name string) string {
 	return "application/octet-stream"
 }
 
-// newGUID returns a random RFC 4122 v4 UUID.
-func newGUID() string {
-	var b [16]byte
-	if _, err := rand.Read(b[:]); err != nil {
-		panic(fmt.Sprintf("crypto/rand: %v", err))
-	}
-	b[6] = b[6]&0x0f | 0x40
+// fileGUID returns the id of one attachment: an RFC 9562 v8 UUID (made by our own rule).
+func fileGUID(mongoID, part string) string {
+	b := sha256.Sum256([]byte(mongoID + "\n" + part))
+	b[6] = b[6]&0x0f | 0x80
 	b[8] = b[8]&0x3f | 0x80
-	return fmt.Sprintf("%x-%x-%x-%x-%x", b[0:4], b[4:6], b[6:8], b[8:10], b[10:])
+	return fmt.Sprintf("%x-%x-%x-%x-%x", b[0:4], b[4:6], b[6:8], b[8:10], b[10:16])
 }

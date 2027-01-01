@@ -2,6 +2,7 @@ package mongostore
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"log"
 	"time"
@@ -120,8 +121,20 @@ func (s *Store) ensureIndexes(ctx context.Context) error {
 			Options: options.Index().SetUnique(true).SetPartialFilterExpression(
 				bson.M{"email.message_id": bson.M{"$gt": ""}}),
 		},
+		{
+			// Sparse: only the few emails that were not sent on yet.
+			Keys:    bson.D{{Key: "handoff.saved_at", Value: 1}},
+			Options: options.Index().SetSparse(true),
+		},
 	}
 	var firstErr error
+	// The same index document-intelligence makes when it reads the queue itself.
+	if _, err := s.db.Collection(constants.MongoCollectionResults).Indexes().CreateOne(ctx, mongo.IndexModel{
+		Keys:    bson.D{{Key: "mongo_id", Value: 1}, {Key: "file_guid", Value: 1}},
+		Options: options.Index().SetUnique(true),
+	}); err != nil {
+		firstErr = err
+	}
 	for _, m := range indexes {
 		if _, err := col.Indexes().CreateOne(ctx, m); err != nil && firstErr == nil {
 			firstErr = err
@@ -140,6 +153,7 @@ var (
 	ErrIMAPServiceConfigNotFound = fmt.Errorf("imap service config not found")
 	ErrIMAPServiceConfigInactive = fmt.Errorf("imap service config inactive")
 	ErrEmailAccountsNotFound     = fmt.Errorf("email accounts config not found")
+	ErrResultInvalid             = fmt.Errorf("result is not a JSON object")
 	ErrEmailAccountsInactive     = fmt.Errorf("email accounts config inactive")
 )
 
@@ -178,6 +192,64 @@ func (s *Store) SaveEmailMetadata(ctx context.Context, doc *models.EmailDocument
 			doc.Email.UID, doc.Email.Account, err)
 	}
 	return result.UpsertedCount > 0, nil
+}
+
+// UnsentMessages returns messages that were saved before the given time and not sent, oldest first.
+func (s *Store) UnsentMessages(ctx context.Context, savedBefore time.Time, limit int) ([]models.SQSEmailMessage, error) {
+	cur, err := s.db.Collection(constants.MongoCollectionEmails).Find(ctx,
+		bson.M{"handoff.saved_at": bson.M{"$lt": savedBefore}},
+		options.Find().SetProjection(bson.M{"mongo_id": 1, "handoff": 1}).SetSort(bson.M{"handoff.saved_at": 1}).SetLimit(int64(limit)))
+	if err != nil {
+		return nil, fmt.Errorf("find unsent messages: %w", err)
+	}
+	var docs []struct {
+		MongoID string         `bson:"mongo_id"`
+		Handoff models.Handoff `bson:"handoff"`
+	}
+	if err := cur.All(ctx, &docs); err != nil {
+		return nil, fmt.Errorf("read unsent messages: %w", err)
+	}
+	msgs := make([]models.SQSEmailMessage, 0, len(docs))
+	for _, d := range docs {
+		var m models.SQSEmailMessage
+		if err := json.Unmarshal([]byte(d.Handoff.Message), &m); err != nil {
+			log.Printf("[mongostore] unsent message of mongo_id=%s is not readable: %v", d.MongoID, err)
+			continue
+		}
+		msgs = append(msgs, m)
+	}
+	return msgs, nil
+}
+
+// MarkSent takes the message off the email.
+func (s *Store) MarkSent(ctx context.Context, mongoID string) error {
+	_, err := s.db.Collection(constants.MongoCollectionEmails).UpdateOne(ctx,
+		bson.M{"mongo_id": mongoID}, bson.M{"$unset": bson.M{"handoff": ""}})
+	return err
+}
+
+// SaveResult stores what document-intelligence found in one attachment (as JSON), or why it
+// found nothing. Saving again replaces what was there.
+func (s *Store) SaveResult(ctx context.Context, mongoID, fileGUID string, result []byte, failure string) error {
+	set := bson.M{"processed_at": time.Now()}
+	unset := bson.M{"result": ""}
+	if failure != "" {
+		set["error"] = failure
+	} else {
+		var doc bson.D
+		if err := bson.UnmarshalExtJSON(result, false, &doc); err != nil {
+			return fmt.Errorf("%w: %v", ErrResultInvalid, err)
+		}
+		set["result"] = doc
+		unset = bson.M{"error": ""}
+	}
+	_, err := s.db.Collection(constants.MongoCollectionResults).UpdateOne(ctx,
+		bson.M{"mongo_id": mongoID, "file_guid": fileGUID},
+		bson.M{"$set": set, "$unset": unset}, options.Update().SetUpsert(true))
+	if err != nil {
+		return fmt.Errorf("save result mongo_id=%s file_guid=%s: %w", mongoID, fileGUID, err)
+	}
+	return nil
 }
 
 func (s *Store) GetIMAPServiceConfig(ctx context.Context) (*models.IMAPServiceConfig, error) {
@@ -230,7 +302,7 @@ func (s *Store) UpdateAttachmentGuids(ctx context.Context, mongoID string, attac
 	res, err := col.UpdateOne(
 		ctx,
 		bson.M{"mongo_id": mongoID},
-		bson.M{"$set": bson.M{"attachments": attachments}},
+		bson.M{"$set": bson.M{"attachments": attachments}, "$unset": bson.M{"processing": ""}}, // no longer failed
 	)
 	if err != nil {
 		return fmt.Errorf("update attachments mongo_id=%s: %w", mongoID, err)

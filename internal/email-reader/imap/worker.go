@@ -14,10 +14,10 @@ import (
 	"emailroom/internal/email-reader/metrics"
 	"emailroom/internal/shared/constants"
 	"emailroom/internal/shared/graph"
+	"emailroom/internal/shared/handoff"
 	"emailroom/internal/shared/mongostore"
 	"emailroom/internal/shared/redisstore"
 	"emailroom/internal/shared/serviceconfig"
-	"emailroom/internal/shared/sqspublisher"
 
 	goimap "github.com/emersion/go-imap"
 	idle "github.com/emersion/go-imap-idle"
@@ -54,7 +54,7 @@ type WorkerConfig struct {
 
 	Redis *redisstore.Store
 	Mongo *mongostore.Store
-	SQS   *sqspublisher.Publisher
+	SQS   handoff.Publisher
 
 	// Tokens resolves OAuth access tokens from the account list (cached in Redis,
 	// force-refreshed on auth failure). Required when AuthMethod is xoauth2;
@@ -103,7 +103,7 @@ type Worker struct {
 	emailConfigID    int
 	redis            *redisstore.Store
 	mongo            *mongostore.Store
-	sqs              *sqspublisher.Publisher
+	sqs              handoff.Publisher
 	tokens           *graph.TokenManager
 	cfgHolder        *serviceconfig.Holder
 	credRefresh      func(ctx context.Context, hospitalID, emailConfigID int) (string, error)
@@ -112,7 +112,7 @@ type Worker struct {
 
 	imapClient *client.Client
 	idleClient *idle.Client
-	updates    chan client.Update
+	newMail    <-chan struct{} // see notices
 
 	// credMu guards password/credRefreshCount, which the watcher's reconnect
 	// path rewrites while pooled dials read them.
@@ -136,14 +136,11 @@ type Worker struct {
 
 func NewWorker(cfg WorkerConfig) *Worker {
 	w := newWorker(cfg)
-	// K processor connections. The watcher holds one more for IDLE, so leave
-	// room for it when the account list states the mailbox's connection limit.
-	k := constants.DefaultConnsPerMailbox
-	if l := cfg.ConnectionLimit; l > 0 && l-1 < k {
-		k = l - 1
-	}
-	if k < 1 {
-		k = 1
+	// K processor connections. The watcher holds one more for IDLE, and
+	// attachment-reader has a share of its own.
+	k, _ := sharedimap.ShareConnections(cfg.ConnectionLimit)
+	if l := cfg.ConnectionLimit; l > 0 && l < sharedimap.MinConnLimit {
+		log.Printf("[worker:%s] connection_limit %d is too low: up to %d connections are used", cfg.Email, l, sharedimap.MinConnLimit)
 	}
 	w.conns = NewConnPool(k, w.dialForPool)
 	return w
@@ -273,8 +270,7 @@ func (w *Worker) Run(ctx context.Context) {
 // connect opens the watcher's connection: dial + authenticate + select INBOX
 // (read-only), with the Redis/credential bookkeeping that only the watcher owns.
 func (w *Worker) connect(ctx context.Context) error {
-	updates := make(chan client.Update, 16)
-	c, err := w.dialAndAuth(ctx, updates, true)
+	c, err := w.dialAndAuth(ctx, true)
 	if err != nil {
 		return err
 	}
@@ -286,7 +282,6 @@ func (w *Worker) connect(ctx context.Context) error {
 		return errConfigInvalid
 	}
 
-	w.updates = updates
 	w.imapClient = c
 	w.idleClient = idle.NewClient(c)
 	w.setCredRefreshCount(0)
@@ -303,7 +298,7 @@ func (w *Worker) connect(ctx context.Context) error {
 // refreshes credentials or touches Redis status — a login failure here is
 // left for the watcher's reconnect path to repair.
 func (w *Worker) dialForPool(ctx context.Context) (*client.Client, error) {
-	c, err := w.dialAndAuth(ctx, nil, false)
+	c, err := w.dialAndAuth(ctx, false)
 	if err != nil {
 		return nil, err
 	}
@@ -317,10 +312,35 @@ func (w *Worker) dialForPool(ctx context.Context) (*client.Client, error) {
 
 const pooledCmdTimeout = 60 * time.Second
 
+// notices reports new mail on c, however many notices the server sends, as one signal.
+// It takes them at all times: go-imap reads answers and notices from the same connection,
+// so a notice left waiting would hold up the answer to the next command, for good.
+func notices(c *client.Client) <-chan struct{} {
+	updates := make(chan client.Update, 16)
+	c.Updates = updates
+	newMail := make(chan struct{}, 1)
+	go func() {
+		for {
+			select {
+			case u := <-updates:
+				if _, ok := u.(*client.MailboxUpdate); ok {
+					select {
+					case newMail <- struct{}{}:
+					default: // already said
+					}
+				}
+			case <-c.LoggedOut():
+				return
+			}
+		}
+	}()
+	return newMail
+}
+
 // dialAndAuth dials TLS and authenticates (password or XOAUTH2). When
-// watcher is true it also owns the failure bookkeeping: auth_failed status and
-// credential refresh. updates may be nil.
-func (w *Worker) dialAndAuth(ctx context.Context, updates chan client.Update, watcher bool) (*client.Client, error) {
+// watcher is true it is told of new mail, and also owns the failure bookkeeping:
+// auth_failed status and credential refresh.
+func (w *Worker) dialAndAuth(ctx context.Context, watcher bool) (*client.Client, error) {
 	provCfg, ok := sharedimap.GetProviderConfig(w.provider)
 	if !ok {
 		log.Printf("[worker:%s] invalid IMAP configuration: unknown provider %q — stopping worker, will retry on next cron sync",
@@ -335,8 +355,8 @@ func (w *Worker) dialAndAuth(ctx context.Context, updates chan client.Update, wa
 	if err != nil {
 		return nil, fmt.Errorf("dial TLS: %w", err)
 	}
-	if updates != nil {
-		c.Updates = updates
+	if watcher {
+		w.newMail = notices(c)
 	}
 
 	if w.useOAuth() {
@@ -511,24 +531,15 @@ func (w *Worker) idleLoop(ctx context.Context) {
 	waitLoop:
 		for {
 			select {
-			case update, ok := <-w.updates:
+			case <-w.newMail:
 				pollTimer.Stop()
-				if !ok {
-					close(stopIdle)
-					<-idleDone
-					log.Printf("[worker:%s] connection lost (updates channel closed)", w.email)
-					_ = w.redis.SetIsActive(ctx, w.email, false)
-					return
+				close(stopIdle)
+				<-idleDone
+				log.Printf("[worker:%s] new mail notification, fetching...", w.email)
+				if err := w.discover(ctx); err != nil {
+					log.Printf("[worker:%s] fetch after IDLE notify: %v", w.email, err)
 				}
-				if _, isMailbox := update.(*client.MailboxUpdate); isMailbox {
-					close(stopIdle)
-					<-idleDone
-					log.Printf("[worker:%s] new mail notification, fetching...", w.email)
-					if err := w.discover(ctx); err != nil {
-						log.Printf("[worker:%s] fetch after IDLE notify: %v", w.email, err)
-					}
-					break waitLoop
-				}
+				break waitLoop
 
 			case <-pollTimer.C:
 				close(stopIdle)

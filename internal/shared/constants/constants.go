@@ -48,9 +48,10 @@ const (
 // ── MongoDB ──────────────────────────────────────────────────────────────────
 
 const (
-	MongoCollectionEmails = "emails"
-	MongoCollectionAppCfg = "application_configurations"
-	MongoConnectTimeout   = 30 * time.Second
+	MongoCollectionEmails  = "emails"
+	MongoCollectionAppCfg  = "application_configurations"
+	MongoCollectionResults = "email_ai_results"
+	MongoConnectTimeout    = 30 * time.Second
 )
 
 // ── Email types ─────────────────────────────────────────────────────────────
@@ -75,7 +76,7 @@ const (
 	RedisUIDCachePrefix        = "uid_cache:"
 	RedisCredentialRefreshChan = "credential_refresh"
 	// RedisUIDCacheTTL is how long a mailbox's place is kept. It must outlast the
-	// time email-reader sleeps (cloudflare/sleep-gate.ts).
+	// time email-reader may be down.
 	RedisUIDCacheTTL      = 24 * time.Hour
 	RedisGraphDeltaPrefix = "graph_delta:"
 	RedisGraphTokenPrefix = "graph_token:"
@@ -152,7 +153,6 @@ const (
 	ScalingStatsTTL    = 90 * time.Second // 3 × ScalingPublishInterval
 
 	DefaultMaxProcessors       = 64
-	DefaultConnsPerMailbox     = 10               // K — below providers' per-mailbox limit
 	DefaultMaxBodyBytes        = 1 << 20          // BSON caps a document at 16MB
 	DefaultDrainTargetSeconds  = 120              // T
 	DefaultSafetyFactor        = 1.3              // S

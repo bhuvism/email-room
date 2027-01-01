@@ -4,10 +4,13 @@ import (
 	"bytes"
 	"context"
 	"crypto/md5"
+	"errors"
+	"fmt"
 	"io"
 	"testing"
 
 	"emailroom/internal/shared/constants"
+	"emailroom/internal/shared/models"
 	"emailroom/internal/testutil/imaptest"
 
 	goimap "github.com/emersion/go-imap"
@@ -82,5 +85,38 @@ func TestFetchTimeout_ScalesWithSize(t *testing.T) {
 	}
 	if large <= 90*1e9 {
 		t.Fatalf("a 137MB transfer must outlast the old fixed 90s ceiling, got %v", large)
+	}
+}
+
+func TestStreamParts_FailedUploadIsReportedBrokenContentIsSkipped(t *testing.T) {
+	srv := imaptest.Start(t)
+	uid := srv.Append(t, imaptest.MultipartMessage("<a@x>", "p", "h", "a.pdf", []byte("some content")))
+	c := srv.Client(t)
+	// Part 1 holds the plain texts, which are not base64; part 2 is the attachment.
+	broken := models.SQSAttachmentPart{Path: []int{1}, Size: 40, Encoding: "base64"}
+	good := models.SQSAttachmentPart{Path: []int{2}, Size: 16, Encoding: "base64"}
+
+	var stored []string
+	store := func(p models.SQSAttachmentPart, r io.Reader) error {
+		b, err := io.ReadAll(r)
+		if err == nil {
+			stored = append(stored, string(b))
+		}
+		return err
+	}
+	if err := streamParts(context.Background(), c, "a", uid, []models.SQSAttachmentPart{broken, good}, store); err != nil {
+		t.Fatalf("broken content must not fail the email: %v", err)
+	}
+	if fmt.Sprint(stored) != "[some content]" {
+		t.Errorf("stored %q", stored)
+	}
+
+	down := errors.New("storage down")
+	err := streamParts(context.Background(), c, "a", uid, []models.SQSAttachmentPart{good}, func(_ models.SQSAttachmentPart, r io.Reader) error {
+		_, _ = io.ReadAll(r)
+		return down
+	})
+	if !errors.Is(err, down) {
+		t.Errorf("a failed upload must fail the email: %v", err)
 	}
 }

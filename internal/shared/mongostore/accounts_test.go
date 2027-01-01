@@ -126,3 +126,59 @@ func TestSaveEmailMetadataDedupAndIndexes(t *testing.T) {
 		t.Fatal("empty Message-ID falls back to uid+account dedup")
 	}
 }
+
+func TestUnsentMessagesAndResults(t *testing.T) {
+	uri := os.Getenv("MONGO_TEST_URI")
+	if uri == "" {
+		t.Skip("MONGO_TEST_URI not set")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	s, err := New(ctx, uri, "emailroom_test_handoff")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close(context.Background())
+	defer s.db.Drop(context.Background())
+	if err := s.ensureIndexes(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	now := time.Now()
+	for id, age := range map[string]time.Duration{"old": 10 * time.Minute, "new": 0} {
+		msg := &models.SQSEmailMessage{MongoID: id, PartsKnown: true, Attachments: []models.SQSAttachmentPart{{Path: []int{2, 1}, FileName: "a.pdf", Size: 5}}}
+		doc := &models.EmailDocument{MongoID: id, Email: models.EmailInfo{UID: id, Account: "a"}, Handoff: models.NewHandoff(msg, now.Add(-age))}
+		if ok, err := s.SaveEmailMetadata(ctx, doc); err != nil || !ok {
+			t.Fatal(ok, err)
+		}
+	}
+	if _, err := s.SaveEmailMetadata(ctx, &models.EmailDocument{MongoID: "none", Email: models.EmailInfo{UID: "none", Account: "a"}, Handoff: models.NewHandoff(nil, now)}); err != nil {
+		t.Fatal(err)
+	}
+	got, err := s.UnsentMessages(ctx, now.Add(-2*time.Minute), 10)
+	if err != nil || len(got) != 1 || got[0].MongoID != "old" || !got[0].PartsKnown || got[0].Attachments[0].Path[1] != 1 {
+		t.Fatalf("unsent = %+v, err = %v", got, err)
+	}
+	if err := s.MarkSent(ctx, "old"); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := s.UnsentMessages(ctx, now.Add(-2*time.Minute), 10); len(got) != 0 {
+		t.Fatalf("still unsent: %+v", got)
+	}
+
+	// First an error, then a result: the result replaces it.
+	if err := s.SaveResult(ctx, "old", "g1", nil, "failed"); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.SaveResult(ctx, "old", "g1", []byte(`{"pageCount":2,"segments":[{"type":"bill","confidence":0.5}]}`), ""); err != nil {
+		t.Fatal(err)
+	}
+	var docs []bson.M
+	cur, err := s.db.Collection(constants.MongoCollectionResults).Find(ctx, bson.M{"result.pageCount": 2, "result.segments.type": "bill"})
+	if err != nil || cur.All(ctx, &docs) != nil || len(docs) != 1 || docs[0]["error"] != nil {
+		t.Fatalf("results = %v, err = %v", docs, err)
+	}
+	if err := s.SaveResult(ctx, "old", "g1", []byte(`[1]`), ""); !errors.Is(err, ErrResultInvalid) {
+		t.Fatalf("not an object: err = %v", err)
+	}
+}

@@ -9,6 +9,7 @@ import (
 	"io"
 	"log"
 	"strconv"
+	"strings"
 	"time"
 
 	graphfetcher "emailroom/internal/attachment-reader/graph"
@@ -16,11 +17,12 @@ import (
 	"emailroom/internal/attachment-reader/s3upload"
 	"emailroom/internal/shared/constants"
 	"emailroom/internal/shared/graph"
+	"emailroom/internal/shared/handoff"
+	sharedimap "emailroom/internal/shared/imap"
 	"emailroom/internal/shared/models"
 	"emailroom/internal/shared/mongostore"
 	"emailroom/internal/shared/redisstore"
 	"emailroom/internal/shared/serviceconfig"
-	"emailroom/internal/shared/sqspublisher"
 
 	"github.com/aws/aws-sdk-go-v2/service/sqs/types"
 )
@@ -33,7 +35,7 @@ type Uploader interface {
 type Handler struct {
 	redis       *redisstore.Store
 	mongo       *mongostore.Store
-	publisher   *sqspublisher.Publisher
+	publisher   handoff.Publisher
 	uploader    Uploader
 	graphTokens *graph.TokenManager
 	graphClient *graph.Client
@@ -47,7 +49,7 @@ type Handler struct {
 func NewHandler(
 	redis *redisstore.Store,
 	mongo *mongostore.Store,
-	publisher *sqspublisher.Publisher,
+	publisher handoff.Publisher,
 	uploader Uploader,
 	serviceCfg *serviceconfig.Holder,
 	graphTokens *graph.TokenManager,
@@ -86,18 +88,47 @@ func (h *Handler) Handle(ctx context.Context, sqsMsg types.Message) error {
 	if err := json.Unmarshal([]byte(*sqsMsg.Body), &msg); err != nil {
 		return fmt.Errorf("unmarshal SQS message: %w", err)
 	}
-	log.Printf("[handler] processing mongo_id=%s uid=%s email=%s integration=%s (delivery %d/%d)",
-		msg.MongoID, msg.EmailUUID, msg.EmailID, msg.IntegrationType, receiveCount, maxReceiveCount)
+	log.Printf("[handler] processing mongo_id=%s (delivery %d/%d)", msg.MongoID, receiveCount, maxReceiveCount)
+	infos, err := h.Store(ctx, &msg)
+	if err != nil {
+		return err
+	}
+	return h.publishProcessed(ctx, msg.MongoID, len(infos))
+}
+
+// connectionsFor is how many emails of this one's mailbox may be fetched at once over IMAP,
+// or 0 if this one needs no IMAP connection.
+func (h *Handler) connectionsFor(ctx context.Context, msg *models.SQSEmailMessage) (int, error) {
+	if msg.IntegrationType != constants.IntegrationIMAP && msg.IntegrationType != "" || msg.EmailID == "" || msg.PartsKnown && len(msg.Attachments) == 0 {
+		return 0, nil
+	}
+	account, err := h.redis.GetEmailConfig(ctx, msg.EmailID)
+	if err != nil {
+		return 0, fmt.Errorf("get connection limit: %w", err)
+	}
+	limit := 0
+	if account != nil { // without one, Store reports it
+		limit = account.ConnectionLimit
+	}
+	_, storing := sharedimap.ShareConnections(limit)
+	return storing, nil
+}
+
+// Store fetches the attachments of one email, stores them, and records them on the email.
+// Doing it again gives the same files.
+func (h *Handler) Store(ctx context.Context, msg *models.SQSEmailMessage) ([]models.AttachmentInfo, error) {
+	log.Printf("[handler] storing attachments mongo_id=%s uid=%s email=%s integration=%s",
+		msg.MongoID, msg.EmailUUID, msg.EmailID, msg.IntegrationType)
 
 	doc, err := h.mongo.GetEmailDocument(ctx, msg.MongoID)
 	if err != nil {
-		return fmt.Errorf("get email document: %w", err)
+		return nil, fmt.Errorf("get email document: %w", err)
 	}
 
 	start := time.Now()
-	infos, err := h.fetchAndUpload(ctx, &msg, doc)
+	infos, err := h.fetchAndUpload(ctx, msg, doc)
 	if err != nil {
-		return fmt.Errorf("fetch attachments: %w", err)
+		return nil, fmt.Errorf("fetch attachments: %w", err)
 	}
 	switch {
 	case len(infos) == 0:
@@ -108,18 +139,17 @@ func (h *Handler) Handle(ctx context.Context, sqsMsg types.Message) error {
 
 	if len(infos) > 0 {
 		if err := h.mongo.UpdateAttachmentGuids(ctx, msg.MongoID, infos); err != nil {
-			return fmt.Errorf("update attachment guids: %w", err)
+			return nil, fmt.Errorf("update attachment guids: %w", err)
 		}
 		log.Printf("[handler] recorded %d attachment(s) on mongo_id=%s", len(infos), msg.MongoID)
 	}
 
-	if err := h.publishProcessed(ctx, msg.MongoID, len(infos)); err != nil {
-		return err
-	}
-
 	log.Printf("[handler] completed mongo_id=%s (%d attachments)", msg.MongoID, len(infos))
-	return nil
+	return infos, nil
 }
+
+// SendsOn reports whether stored attachments go on to document-intelligence.
+func (h *Handler) SendsOn() bool { return h.serviceCfg.ShouldPushToDownstreamQueue() }
 
 // publishProcessed tells the downstream queue an email's attachments are stored.
 // With none stored there is nothing to process, so nothing is sent.
@@ -231,7 +261,7 @@ func (h *Handler) streamIMAP(ctx context.Context, msg *models.SQSEmailMessage, p
 				name = constants.DefaultAttName
 			}
 			sum := md5.New()
-			res, err := h.uploader.Upload(ctx, s3upload.Request{MongoID: msg.MongoID, FileName: name, Size: -1}, io.TeeReader(r, sum))
+			res, err := h.uploader.Upload(ctx, s3upload.Request{MongoID: msg.MongoID, Part: partID(part.Path), FileName: name, Size: -1}, io.TeeReader(r, sum))
 			if err != nil {
 				log.Printf("[handler] mongo_id=%s upload of %q to S3 failed (failing the message so it is retried): %v", msg.MongoID, name, err)
 				return err
@@ -256,13 +286,17 @@ func (h *Handler) streamIMAP(ctx context.Context, msg *models.SQSEmailMessage, p
 // the legacy whole-message IMAP path). A failed upload is logged and skipped.
 func (h *Handler) uploadBuffered(ctx context.Context, mongoID string, atts []models.FetchedAttachment) ([]models.AttachmentInfo, error) {
 	var infos []models.AttachmentInfo
+	seen := map[string]int{}
 	for _, att := range atts {
-		res, err := h.uploader.Upload(ctx, s3upload.Request{MongoID: mongoID, FileName: att.FileName, Size: int64(len(att.Data))}, bytes.NewReader(att.Data))
+		sum := md5.Sum(att.Data)
+		// The order can differ from one time to the next, so the content says which one it is.
+		same := fmt.Sprintf("%s\n%x", att.FileName, sum)
+		seen[same]++
+		res, err := h.uploader.Upload(ctx, s3upload.Request{MongoID: mongoID, Part: fmt.Sprintf("%s\n%d", same, seen[same]), FileName: att.FileName, Size: int64(len(att.Data))}, bytes.NewReader(att.Data))
 		if err != nil {
 			log.Printf("[handler] mongo_id=%s upload of %q to S3 failed (%d of %d stored); failing the message so it is retried: %v", mongoID, att.FileName, len(infos), len(atts), err)
 			return nil, fmt.Errorf("upload %q to S3: %w", att.FileName, err)
 		}
-		sum := md5.Sum(att.Data)
 		infos = append(infos, models.AttachmentInfo{
 			FileGUID: res.GUID,
 			FileName: att.FileName,
@@ -273,6 +307,11 @@ func (h *Handler) uploadBuffered(ctx context.Context, mongoID string, atts []mod
 		log.Printf("[handler] mongo_id=%s stored %q -> s3://%s/%s (%d bytes, md5=%x)", mongoID, att.FileName, res.Bucket, res.Key, res.Bytes, sum)
 	}
 	return infos, nil
+}
+
+// partID is an attachment's place in the email, e.g. "2.1".
+func partID(path []int) string {
+	return strings.Trim(strings.ReplaceAll(fmt.Sprint(path), " ", "."), "[]")
 }
 
 // lookupHospitalAndConfig pulls the hospital_id + email_config_id needed

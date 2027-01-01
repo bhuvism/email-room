@@ -13,11 +13,11 @@ import (
 	"emailroom/internal/shared/accountsource"
 	"emailroom/internal/shared/constants"
 	"emailroom/internal/shared/graph"
+	"emailroom/internal/shared/handoff"
 	"emailroom/internal/shared/models"
 	"emailroom/internal/shared/mongostore"
 	"emailroom/internal/shared/redisstore"
 	"emailroom/internal/shared/serviceconfig"
-	"emailroom/internal/shared/sqspublisher"
 )
 
 // workerHandle is satisfied by both imap.Worker and graph.Worker so the pool
@@ -47,7 +47,7 @@ type Pool struct {
 	cancelFns   map[string]context.CancelFunc
 	redis       *redisstore.Store
 	mongo       *mongostore.Store
-	sqs         *sqspublisher.Publisher
+	sqs         handoff.Publisher
 	accounts    *accountsource.Source
 	graphTokens *graph.TokenManager
 	maxWorkers  int
@@ -66,7 +66,7 @@ type Pool struct {
 func New(
 	redis *redisstore.Store,
 	mongo *mongostore.Store,
-	sqs *sqspublisher.Publisher,
+	sqs handoff.Publisher,
 	accounts *accountsource.Source,
 	graphTokens *graph.TokenManager,
 	opts Options,

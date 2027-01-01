@@ -78,8 +78,11 @@ func (c *Consumer) Delete(ctx context.Context, receiptHandle string) error {
 }
 
 // QueueDepth returns the approximate message count as a numeric string.
-// Always returns "0" on error or when SQS reports no value.
+// Always returns "0" on error, when SQS reports no value, or without a queue.
 func (c *Consumer) QueueDepth(ctx context.Context) (string, error) {
+	if c == nil {
+		return "0", nil
+	}
 	out, err := c.client.GetQueueAttributes(ctx, &sqs.GetQueueAttributesInput{
 		QueueUrl:       aws.String(c.queueURL),
 		AttributeNames: []types.QueueAttributeName{types.QueueAttributeNameApproximateNumberOfMessages},

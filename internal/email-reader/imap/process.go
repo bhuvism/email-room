@@ -177,6 +177,7 @@ func (w *Worker) persist(ctx context.Context, msg *goimap.Message, info structur
 		Attachments: []models.AttachmentInfo{},
 		QC:          models.QCInfo{},
 	}
+	doc.Handoff = models.NewHandoff(w.message(doc, info), now)
 
 	inserted, err := w.mongo.SaveEmailMetadata(ctx, doc)
 	if err != nil {
@@ -185,7 +186,7 @@ func (w *Worker) persist(ctx context.Context, msg *goimap.Message, info structur
 	}
 
 	if !inserted {
-		log.Printf("[worker:%s] UID=%d already exists, skipping SQS publish", w.email, msg.Uid)
+		log.Printf("[worker:%s] UID=%d already exists, not sent again", w.email, msg.Uid)
 		return nil
 	}
 
@@ -198,13 +199,26 @@ func (w *Worker) persist(ctx context.Context, msg *goimap.Message, info structur
 // publish hands an email to attachment-reader. Emails without attachments are
 // complete once saved, so they are not queued.
 func (w *Worker) publish(ctx context.Context, doc *models.EmailDocument, info structureInfo) {
-	if !doc.Email.NeedsAttachmentProcessing() {
+	msg := w.message(doc, info)
+	if msg == nil {
 		log.Printf("[worker:%s] no attachments, not queued uid=%s mongo_id=%s", w.email, doc.Email.UID, doc.MongoID)
 		return
 	}
 	sqsCtx, sqsCancel := context.WithTimeout(ctx, w.sqsPublishTimeout())
 	defer sqsCancel()
-	sqsMsg := &models.SQSEmailMessage{
+	if err := w.sqs.Publish(sqsCtx, msg); err != nil {
+		log.Printf("[worker:%s] publish FAILED uid=%s, it will be sent again: %v", w.email, doc.Email.UID, err)
+	} else {
+		log.Printf("[worker:%s] publish OK uid=%s mongo_id=%s", w.email, doc.Email.UID, doc.MongoID)
+	}
+}
+
+// message is what attachment-reader needs to know about an email; nil if it has no attachments.
+func (w *Worker) message(doc *models.EmailDocument, info structureInfo) *models.SQSEmailMessage {
+	if !doc.Email.NeedsAttachmentProcessing() {
+		return nil
+	}
+	return &models.SQSEmailMessage{
 		MongoID:         doc.MongoID,
 		EmailUUID:       doc.Email.UID,
 		EmailProvider:   doc.Email.Provider,
@@ -213,11 +227,6 @@ func (w *Worker) publish(ctx context.Context, doc *models.EmailDocument, info st
 		PartsKnown:      true,
 		AttachmentBytes: info.attachmentBytes(),
 		Attachments:     info.Attachments,
-	}
-	if err := w.sqs.Publish(sqsCtx, sqsMsg); err != nil {
-		log.Printf("[worker:%s] SQS publish FAILED uid=%s: %v", w.email, doc.Email.UID, err)
-	} else {
-		log.Printf("[worker:%s] SQS publish OK uid=%s mongo_id=%s", w.email, doc.Email.UID, doc.MongoID)
 	}
 }
 

@@ -17,7 +17,8 @@ type Server struct {
 	consumer *sqsconsumer.Consumer
 }
 
-func New(pool *worker.Pool, consumer *sqsconsumer.Consumer) *Server {
+// New builds the server. consumer is nil when emails come from a workflow and not from SQS.
+func New(pool *worker.Pool, consumer *sqsconsumer.Consumer, records Records) *Server {
 	gin.SetMode(gin.ReleaseMode)
 	s := &Server{
 		router:   gin.New(),
@@ -25,7 +26,7 @@ func New(pool *worker.Pool, consumer *sqsconsumer.Consumer) *Server {
 		consumer: consumer,
 	}
 	s.router.Use(gin.Recovery())
-	s.routes()
+	s.routes(records)
 	return s
 }
 
@@ -33,7 +34,7 @@ func (s *Server) Engine() http.Handler {
 	return s.router
 }
 
-func (s *Server) routes() {
+func (s *Server) routes(records Records) {
 	root := s.router.Group("/services/email-attachment")
 	root.GET("/health", s.health)
 
@@ -41,6 +42,7 @@ func (s *Server) routes() {
 	v1.GET("/metrics", s.metrics)
 	v1.GET("/queue-depth", s.queueDepth)
 	v1.GET("/scaling", s.scaling)
+	emailRoutes(v1, s.pool, records)
 }
 
 func (s *Server) health(c *gin.Context) {

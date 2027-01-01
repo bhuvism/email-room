@@ -24,9 +24,9 @@ import (
 // ranged fetches, BODY.PEEK[path]<off.len>, so peak memory is one chunk
 // (plus the decoder's small buffers) regardless of attachment size.
 //
-// fn's error is treated as an upload problem and only skips that part. An IMAP
-// or deadline failure while reading is not: StreamParts then returns it, so the
-// whole message is retried via SQS redelivery.
+// Any failure to read or to store a part is returned, so that the whole email is tried
+// again. Only a part whose content cannot be decoded is skipped: it would be the same
+// next time, and must not hold up the others.
 func StreamParts(
 	ctx context.Context,
 	provider, email string,
@@ -52,9 +52,20 @@ func StreamParts(
 	}
 	defer func() { _ = c.Logout() }()
 
+	return streamParts(ctx, c, email, uid, parts, fn)
+}
+
+func streamParts(
+	ctx context.Context,
+	c *client.Client,
+	email string,
+	uid uint32,
+	parts []models.SQSAttachmentPart,
+	fn func(part models.SQSAttachmentPart, r io.Reader) error,
+) error {
 	for _, part := range parts {
 		pr := &partReader{ctx: ctx, c: c, uid: uid, path: part.Path, size: part.Size}
-		dec := transferDecoder(part.Encoding, pr)
+		dec := &errReader{r: transferDecoder(part.Encoding, pr)}
 
 		log.Printf("[fetcher:%s] UID %d: streaming part %v %q (%d wire bytes)", email, uid, part.Path, part.FileName, part.Size)
 		if err := fn(part, dec); err != nil {
@@ -64,10 +75,27 @@ func StreamParts(
 			if ctx.Err() != nil {
 				return fmt.Errorf("fetch part %v of UID %d: %w", part.Path, uid, ctx.Err())
 			}
-			log.Printf("[fetcher:%s] UID %d: part %v upload failed, skipping: %v", email, uid, part.Path, err)
+			if dec.err == nil {
+				return fmt.Errorf("store part %v of UID %d: %w", part.Path, uid, err)
+			}
+			log.Printf("[fetcher:%s] UID %d: part %v has broken content, skipping: %v", email, uid, part.Path, dec.err)
 		}
 	}
 	return nil
+}
+
+// errReader remembers that reading failed, which tells it apart from a failed upload.
+type errReader struct {
+	r   io.Reader
+	err error
+}
+
+func (e *errReader) Read(p []byte) (int, error) {
+	n, err := e.r.Read(p)
+	if err != nil && err != io.EOF {
+		e.err = err
+	}
+	return n, err
 }
 
 // transferDecoder undoes the Content-Transfer-Encoding. The base64 decoder
