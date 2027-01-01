@@ -17,9 +17,12 @@ Add a mailbox to read (for Gmail, use an app password):
 docker compose -f dev/docker-compose.yml exec mongo mongosh emailroom --eval '
 db.application_configurations.updateOne({ usage: "email_accounts" }, { $push: { "configuration.accounts": {
   hospital_id: 1, email_config_id: 1, email_address: "you@example.com", email_password: "app-password",
-  email_provider: "gmail", server_host: "imap.gmail.com", integration_type: "IMAP", connection_limit: 5
+  email_provider: "gmail", server_host: "imap.gmail.com", integration_type: "IMAP", connection_limit: 15
 } } })'
 ```
+
+`connection_limit` is how many connections the provider allows for one mailbox: 15 for Gmail, at least 3.
+The two services divide it between them, so together they never open more.
 
 Start each service in its own terminal:
 
@@ -52,7 +55,8 @@ Redis
   ▼
 READ THE EMAIL
 email-reader ◄──► Mail server (IMAP, or Microsoft Graph)
-  │  4. Keeps a connection open and is told when mail arrives
+  │  4. Keeps a connection open and is told when mail arrives. It uses only its share of
+  │     the mailbox's connection_limit; the rest is for step 9
   │  5. Fetches the headers, the text and a list of attachments, not the files
   │  6. Marks one-time-password emails
   ├──► MongoDB "emails"            7. Saves the email, and with it the message for step 8
@@ -65,7 +69,8 @@ STORE THE ATTACHMENTS: one workflow per email (cloudflare/store-workflow.ts)
   │  done stays done, and one that fails is tried again for about two hours
   │
   ├──► attachment-reader           9. "Store the attachments of this email"
-  │      ├──► Mail server             Fetches each in small pieces, once there is memory for them
+  │      ├──► Mail server             Fetches each in small pieces, once the mailbox has a free
+  │      │                            connection and there is memory for them
   │      ├──► S3 or Cloudflare R2     Streams it to attachments/<email id>/<file id>/<name>.
   │      │                            The file id never changes, so trying again adds no copies
   │      └──► MongoDB "emails"        Adds each file's name, checksum and location

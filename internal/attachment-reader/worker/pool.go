@@ -2,6 +2,7 @@ package worker
 
 import (
 	"context"
+	"encoding/json"
 	"log"
 	"sync"
 	"sync/atomic"
@@ -19,6 +20,7 @@ type Pool struct {
 	handler       *Handler
 	maxConcurrent int
 	admit         *Admitter
+	mailboxes     *Mailboxes
 
 	// sem holds one slot per message this pod has received and not finished.
 	// Slots are reserved BEFORE polling, so the pod never holds more messages
@@ -58,6 +60,7 @@ func NewPool(consumer *sqsconsumer.Consumer, handler *Handler, maxConcurrent int
 		handler:       handler,
 		maxConcurrent: maxConcurrent,
 		admit:         admit,
+		mailboxes:     NewMailboxes(),
 		sem:           make(chan struct{}, maxConcurrent),
 		calls:         make(chan struct{}, maxConcurrent),
 	}
@@ -138,6 +141,14 @@ func (p *Pool) reserveSlots(ctx context.Context) int {
 
 func (p *Pool) handle(ctx context.Context, msg types.Message) {
 	weight, known := messageWeight(*msg.Body)
+	var email models.SQSEmailMessage
+	_ = json.Unmarshal([]byte(*msg.Body), &email) // Handle reports a message that cannot be read
+	release, err := p.connection(ctx, &email)
+	if err != nil {
+		log.Printf("[pool] no connection for mongo_id=%s: %v", email.MongoID, err)
+		return
+	}
+	defer release()
 	_ = p.work(ctx, weight, known, func() error {
 		err := p.handler.Handle(ctx, msg)
 		if err == nil {
@@ -149,9 +160,24 @@ func (p *Pool) handle(ctx context.Context, msg types.Message) {
 	})
 }
 
-// Store does the work for one email at once and returns what was stored. It waits for a free
-// slot and for memory, like a message from the queue.
+// connection waits until one more connection to the email's mailbox may be opened.
+func (p *Pool) connection(ctx context.Context, msg *models.SQSEmailMessage) (release func(), err error) {
+	limit, err := p.handler.connectionsFor(ctx, msg)
+	if err != nil || limit == 0 {
+		return func() {}, err
+	}
+	return p.mailboxes.Acquire(ctx, msg.EmailID, limit)
+}
+
+// Store does the work for one email at once and returns what was stored. It waits for a
+// connection to the mailbox, a free slot and memory. The connection comes first: otherwise
+// the emails of one busy mailbox would wait in all the slots, and hold up every other one.
 func (p *Pool) Store(ctx context.Context, msg *models.SQSEmailMessage) (infos []models.AttachmentInfo, err error) {
+	release, err := p.connection(ctx, msg)
+	if err != nil {
+		return nil, err
+	}
+	defer release()
 	select {
 	case p.calls <- struct{}{}:
 	case <-ctx.Done():

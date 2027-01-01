@@ -18,6 +18,7 @@ import (
 	"emailroom/internal/shared/constants"
 	"emailroom/internal/shared/graph"
 	"emailroom/internal/shared/handoff"
+	sharedimap "emailroom/internal/shared/imap"
 	"emailroom/internal/shared/models"
 	"emailroom/internal/shared/mongostore"
 	"emailroom/internal/shared/redisstore"
@@ -93,6 +94,24 @@ func (h *Handler) Handle(ctx context.Context, sqsMsg types.Message) error {
 		return err
 	}
 	return h.publishProcessed(ctx, msg.MongoID, len(infos))
+}
+
+// connectionsFor is how many emails of this one's mailbox may be fetched at once over IMAP,
+// or 0 if this one needs no IMAP connection.
+func (h *Handler) connectionsFor(ctx context.Context, msg *models.SQSEmailMessage) (int, error) {
+	if msg.IntegrationType != constants.IntegrationIMAP && msg.IntegrationType != "" || msg.EmailID == "" || msg.PartsKnown && len(msg.Attachments) == 0 {
+		return 0, nil
+	}
+	account, err := h.redis.GetEmailConfig(ctx, msg.EmailID)
+	if err != nil {
+		return 0, fmt.Errorf("get connection limit: %w", err)
+	}
+	limit := 0
+	if account != nil { // without one, Store reports it
+		limit = account.ConnectionLimit
+	}
+	_, storing := sharedimap.ShareConnections(limit)
+	return storing, nil
 }
 
 // Store fetches the attachments of one email, stores them, and records them on the email.

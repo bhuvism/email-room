@@ -38,7 +38,7 @@
   // Two per email with attachments, both with the ID of the email. More than the limit wait their turn.
   "workflows": [
     // Stores the attachments: seconds of work. attachment-reader takes MAX_CONCURRENT of them at a time.
-    { "name": "email-ingestion-emails", "binding": "EMAILS", "class_name": "EmailWorkflow", "concurrency": { "limit": 20 } },
+    { "name": "email-ingestion-emails", "binding": "EMAILS", "class_name": "EmailWorkflow", "concurrency": { "limit": 60 } },
     // Has them analysed: mostly waits, and counts while it does. document-intelligence decides whose turn it is.
     { "name": "email-ingestion-analysis", "binding": "ANALYSIS", "class_name": "AnalysisWorkflow", "concurrency": { "limit": 100 } }
   ],
@@ -57,7 +57,8 @@
     "MAX_WORKERS": "10000",
     "MAX_PROCESSORS": "16",
     "MAX_BODY_BYTES": "1048576",
-    "MAX_CONCURRENT": "8",
+    // Emails stored at once. Memory stays safe because the next two limit the bytes (see load-test/).
+    "MAX_CONCURRENT": "40",
     "ATTACHMENT_BYTE_BUDGET_MB": "128",
     "LARGE_MESSAGE_THRESHOLD_MB": "10",
     "LARGE_LANES": "2",

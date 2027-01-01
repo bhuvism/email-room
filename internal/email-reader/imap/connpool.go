@@ -12,8 +12,8 @@ import (
 var ErrPoolClosed = errors.New("imap connection pool closed")
 
 // ConnPool bounds how many IMAP connections one mailbox has open for
-// processing, so the shared processor pool cannot exceed the provider's
-// per-mailbox concurrent-connection limit (K). The watcher's IDLE connection
+// processing, so the shared processor pool cannot exceed this service's share
+// of the provider's per-mailbox limit (K, see ShareConnections). The watcher's IDLE connection
 // is separate and never enters the pool.
 //
 // Connections are created lazily, reused while healthy, and the slots channel

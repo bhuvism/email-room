@@ -153,7 +153,6 @@ const (
 	ScalingStatsTTL    = 90 * time.Second // 3 × ScalingPublishInterval
 
 	DefaultMaxProcessors       = 64
-	DefaultConnsPerMailbox     = 10               // K — below providers' per-mailbox limit
 	DefaultMaxBodyBytes        = 1 << 20          // BSON caps a document at 16MB
 	DefaultDrainTargetSeconds  = 120              // T
 	DefaultSafetyFactor        = 1.3              // S
